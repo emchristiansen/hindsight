@@ -160,14 +160,21 @@ class _CooccurrenceIndex:
     degree_by_name: dict[str, int] = field(default_factory=dict)
 
 
-def _build_cooccurrence_index(rows: list[Any], id_to_name: dict[str, str]) -> _CooccurrenceIndex:
+def _build_cooccurrence_index(
+    rows: list[Any], id_to_name: dict[str, str], degrees: dict[Any, int] | None = None
+) -> _CooccurrenceIndex:
     """Index co-occurrence rows by entity, and count each named entity's degree.
 
-    ``rows`` must cover the full neighbourhood of every id in ``id_to_name`` for the degrees
-    to be exact — every caller fetches with ``entity_id_1 = ANY(...) OR entity_id_2 = ANY(...)``
-    over exactly those ids (or over the whole bank), so they are. Degree is counted over *all*
-    partners, including ones outside ``id_to_name``: it measures how indiscriminate an entity
-    is, which is the whole point of the weighting in ``_cooccurrence_weight``.
+    Without ``degrees``, ``rows`` must cover the full neighbourhood of every id in
+    ``id_to_name`` for the degrees to be exact — the full and Oracle callers fetch with
+    ``entity_id_1 = ANY(...) OR entity_id_2 = ANY(...)`` over exactly those ids (or over the
+    whole bank), so they are. Degree is counted over *all* partners, including ones outside
+    ``id_to_name``: it measures how indiscriminate an entity is, which is the whole point of
+    the weighting in ``_cooccurrence_weight``.
+
+    With ``degrees`` (entity id -> distinct-partner count, computed by the database), ``rows``
+    need only hold the pairs whose two ends are both in ``id_to_name``: those are the only
+    rows that add a name to ``by_entity`` for an id the scorer looks up.
     """
     index = _CooccurrenceIndex()
     neighbours: dict[str, set[str]] = defaultdict(set)
@@ -182,8 +189,9 @@ def _build_cooccurrence_index(rows: list[Any], id_to_name: dict[str, str]) -> _C
         if eid1 in id_to_name:
             index.by_entity[eid2].add(id_to_name[eid1])
     for entity_id, name in id_to_name.items():
+        degree = len(neighbours[entity_id]) if degrees is None else degrees.get(entity_id, 0)
         # Same name from two ids can only happen mid-merge; keep the larger degree.
-        index.degree_by_name[name] = max(index.degree_by_name.get(name, 0), len(neighbours[entity_id]))
+        index.degree_by_name[name] = max(index.degree_by_name.get(name, 0), degree)
     return index
 
 
@@ -902,27 +910,46 @@ class EntityResolver:
             )
             candidate_ids.add(row["id"])
 
-        # Fetch co-occurrences only for the candidate entities (not all bank entities)
+        # Fetch co-occurrences only for the candidate entities (not all bank entities).
+        # The scorer reads two things: which other candidates each candidate co-occurs with,
+        # and each candidate's degree. A hub entity co-occurs with tens of thousands of others,
+        # so fetching every row that touches a candidate and indexing it here held the event
+        # loop for seconds per batch. The database returns, per candidate, its count and its
+        # partners among the candidates instead, in one statement so both come from one
+        # snapshot. A count is the distinct-partner degree because the primary key makes each
+        # (entity_id_1, entity_id_2) row unique and entity_cooccurrence_order_check
+        # (entity_id_1 < entity_id_2) rules out a reversed duplicate and a self-pair; for the
+        # same reason each candidate pair is listed once, under its entity_id_1.
         cooccurrence_map: dict[str, set[str]] = {}
         cooccurrence_degrees: dict[str, int] = {}
         if candidate_ids:
             candidate_id_list = list(candidate_ids)
-            cooc_rows = await conn.fetch(
+            cooc_table = fq_table("entity_cooccurrences")
+            scope_rows = await conn.fetch(
                 f"""
-                SELECT ec.entity_id_1, ec.entity_id_2
-                FROM {fq_table("entity_cooccurrences")} ec
-                WHERE ec.entity_id_1 = ANY($1::uuid[])
-                   OR ec.entity_id_2 = ANY($1::uuid[])
+                SELECT c.id,
+                       (SELECT COUNT(*) FROM {cooc_table} ec WHERE ec.entity_id_1 = c.id)
+                       + (SELECT COUNT(*) FROM {cooc_table} ec WHERE ec.entity_id_2 = c.id) AS degree,
+                       ARRAY(
+                           SELECT ec.entity_id_2 FROM {cooc_table} ec
+                           WHERE ec.entity_id_1 = c.id AND ec.entity_id_2 = ANY($1::uuid[])
+                       ) AS partners
+                FROM unnest($1::uuid[]) AS c(id)
                 """,
                 candidate_id_list,
             )
+            cooc_rows = [
+                {"entity_id_1": row["id"], "entity_id_2": partner} for row in scope_rows for partner in row["partners"]
+            ]
             # Build name lookup for co-occurrence mapping
             id_to_name = {
                 row["id"]: row["canonical_name"].lower()
                 for cands in all_candidates.values()
                 for row in [{"id": c[0], "canonical_name": c[1]} for c in cands]
             }
-            cooccurrences = _build_cooccurrence_index(cooc_rows, id_to_name)
+            cooccurrences = _build_cooccurrence_index(
+                cooc_rows, id_to_name, degrees={row["id"]: row["degree"] for row in scope_rows}
+            )
             cooccurrence_map = cooccurrences.by_entity
             cooccurrence_degrees = cooccurrences.degree_by_name
 
