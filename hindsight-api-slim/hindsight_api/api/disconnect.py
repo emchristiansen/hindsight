@@ -35,6 +35,7 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
 
 from ..cancellation import CancellationToken
+from ..reflect_diagnostics import reflect_event, reflect_invocation, reflect_phase
 
 # Key under which the per-request CancellationToken is stored on the ASGI scope.
 # A dedicated top-level scope key (not scope["state"]) avoids any interaction
@@ -78,6 +79,21 @@ class ClientDisconnectCancellationMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if scope.get("path", "").endswith("/reflect"):
+            with reflect_invocation(new=True), reflect_phase("http"):
+
+                async def observed_send(message: MutableMapping[str, Any]) -> None:
+                    # Record only after send accepts the message; this does not
+                    # prove a remote client received it or had no local timeout.
+                    await send(message)
+                    if message["type"] == "http.response.start":
+                        reflect_event("http", "response_start", status=message["status"])
+
+                await self._run_monitored(scope, receive, observed_send)
+        else:
+            await self._run_monitored(scope, receive, send)
+
+    async def _run_monitored(self, scope: Scope, receive: Receive, send: Send) -> None:
         token = CancellationToken()
         scope[SCOPE_CANCELLATION_TOKEN] = token
 
@@ -92,7 +108,10 @@ class ClientDisconnectCancellationMiddleware:
             while True:
                 message = await receive()
                 if message["type"] == "http.disconnect":
+                    reflect_event("http", "disconnect_observed")
                     token.cancel(_CLIENT_DISCONNECTED_REASON)
+                    # Signalling the token is not observing a checkpoint stop.
+                    reflect_event("http", "cancel_requested")
                     await queue.put(message)
                     return
                 await queue.put(message)

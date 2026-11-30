@@ -55,6 +55,7 @@ from ..config import (
     get_config,
 )
 from ..metrics import get_metrics_collector
+from ..reflect_diagnostics import observe_reflect
 from ..tracing import create_operation_span, extract_task_trace_context, inject_task_trace_context
 from ..utils import mask_network_location
 from ..worker.exceptions import DeferOperation, RetryTaskAt, format_task_error
@@ -15191,6 +15192,7 @@ class MemoryEngine(MemoryEngineInterface):
         return self._reflect_llm_config
 
     @_bind_bank_id()
+    @observe_reflect("engine", entry=True)
     async def reflect_async(
         self,
         bank_id: str,

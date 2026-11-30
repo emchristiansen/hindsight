@@ -38,6 +38,7 @@ from hindsight_api.engine.audit import (
 )
 from hindsight_api.engine.llm_trace import LLMRequestListResponse, LLMRequestStatsResponse
 from hindsight_api.extensions import AuthenticationError, BankWriteOperation, PrecheckOperation
+from hindsight_api.reflect_diagnostics import reflect_event
 
 
 def _parse_metadata(metadata: Any) -> dict[str, Any]:
@@ -428,6 +429,8 @@ async def run_cancellable_on_disconnect(
     try:
         return await coro
     except OperationCancelledError as e:
+        if operation == "reflect":
+            reflect_event("http", "operation_cancelled")
         logger.info(f"[{operation.upper()} CANCELLED] bank={bank_id} reason={e.reason}")
         raise HTTPException(status_code=_CLIENT_CLOSED_REQUEST_STATUS_CODE, detail=e.reason) from e
 

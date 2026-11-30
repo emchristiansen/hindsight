@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ...cancellation import OperationCancelledError
 from ...config import DEFAULT_RECALL_CHUNKS_MAX_TOKENS, DEFAULT_RECALL_MAX_TOKENS, get_config
+from ...reflect_diagnostics import observe_reflect, reflect_event, reflect_phase
 from ..llm_interface import LLM_TOOL_CHOICE_AUTO, LLMToolChoice
 from ..llm_trace import LLMQueueWait, reset_queue_wait_sink, set_queue_wait_sink
 from ..llm_transport import describe_llm_error
@@ -514,9 +515,10 @@ def _spawn_cache_cleanup(
         try:
             # Let any overlapped create land first, so its cache is registered in
             # the session and actually gets deleted rather than lingering to TTL.
-            if cache_tasks:
-                await asyncio.gather(*cache_tasks, return_exceptions=True)
-            await provider_impl.delete_cache_session(session_id)
+            with reflect_phase("cache_cleanup"):
+                if cache_tasks:
+                    await asyncio.gather(*cache_tasks, return_exceptions=True)
+                await provider_impl.delete_cache_session(session_id)
         except Exception:
             logger.debug("[REFLECT %s] cache session teardown failed (will age out on TTL)", reflect_id)
 
@@ -527,8 +529,10 @@ def _spawn_cache_cleanup(
         return
     _cache_cleanup_tasks.add(task)
     task.add_done_callback(_cache_cleanup_tasks.discard)
+    reflect_event("agent", "cache_cleanup_detached")
 
 
+@observe_reflect("agent")
 async def run_reflect_agent(
     llm_config: "AnyLLMProvider",
     bank_id: str,
@@ -2136,6 +2140,7 @@ async def _process_done_tool(
     )
 
 
+@observe_reflect("retrieval")
 async def _execute_tool_with_timing(
     tc: "LLMToolCall",
     search_mental_models_fn: Callable[[str, int], Awaitable[dict[str, Any]]],

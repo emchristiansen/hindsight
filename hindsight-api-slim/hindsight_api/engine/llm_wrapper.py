@@ -14,6 +14,7 @@ from json_repair import repair_json
 from pydantic import BaseModel
 
 from .._cross_loop import CrossLoopSemaphore
+from ..reflect_diagnostics import observe_reflect, reflect_phase
 from .response_models import LLMCallResult
 
 # Vertex AI imports (conditional - for LLMProvider to pass credentials to GeminiLLM)
@@ -1209,6 +1210,7 @@ class LLMProvider:
             logger.exception("Cache prefix lookup failed; falling back to uncached call")
             return None
 
+    @observe_reflect("llm")
     async def call(
         self,
         messages: list[dict[str, str]],
@@ -1346,20 +1348,22 @@ class LLMProvider:
                 try:
                     # Delegate to provider implementation
                     attempt_kwarg = {"attempt_context": lambda: _attempt_permits(scope)} if attempt_gated else {}
-                    result = await self._provider_impl.call(
-                        messages=messages,
-                        response_format=response_format,
-                        max_completion_tokens=max_completion_tokens,
-                        temperature=temperature,
-                        scope=scope,
-                        max_retries=max_retries,
-                        initial_backoff=initial_backoff,
-                        max_backoff=max_backoff,
-                        skip_validation=skip_validation,
-                        strict_schema=strict_schema,
-                        **cache_kwarg,
-                        **attempt_kwarg,
-                    )
+                    # Includes provider-owned retries/queueing, not just wire time.
+                    with reflect_phase("provider"):
+                        result = await self._provider_impl.call(
+                            messages=messages,
+                            response_format=response_format,
+                            max_completion_tokens=max_completion_tokens,
+                            temperature=temperature,
+                            scope=scope,
+                            max_retries=max_retries,
+                            initial_backoff=initial_backoff,
+                            max_backoff=max_backoff,
+                            skip_validation=skip_validation,
+                            strict_schema=strict_schema,
+                            **cache_kwarg,
+                            **attempt_kwarg,
+                        )
                 except Exception as e:
                     # The provider call may have succeeded (and incurred token
                     # cost) before local parsing/validation raised; attach the
@@ -1398,6 +1402,7 @@ class LLMProvider:
         # (#3729). Clean output is returned unchanged, object identity included.
         return sanitize_value(result)
 
+    @observe_reflect("llm")
     async def call_with_tools(
         self,
         messages: list[dict[str, Any]],
@@ -1496,19 +1501,21 @@ class LLMProvider:
                 try:
                     # Delegate to provider implementation
                     attempt_kwarg = {"attempt_context": lambda: _attempt_permits(scope)} if attempt_gated else {}
-                    result = await self._provider_impl.call_with_tools(
-                        messages=messages,
-                        tools=tools,
-                        max_completion_tokens=max_completion_tokens,
-                        temperature=temperature,
-                        scope=scope,
-                        max_retries=max_retries,
-                        initial_backoff=initial_backoff,
-                        max_backoff=max_backoff,
-                        tool_choice=tool_choice,
-                        **cache_kwarg,
-                        **attempt_kwarg,
-                    )
+                    # Includes provider-owned retries/queueing, not just wire time.
+                    with reflect_phase("provider"):
+                        result = await self._provider_impl.call_with_tools(
+                            messages=messages,
+                            tools=tools,
+                            max_completion_tokens=max_completion_tokens,
+                            temperature=temperature,
+                            scope=scope,
+                            max_retries=max_retries,
+                            initial_backoff=initial_backoff,
+                            max_backoff=max_backoff,
+                            tool_choice=tool_choice,
+                            **cache_kwarg,
+                            **attempt_kwarg,
+                        )
                 except Exception as e:
                     # The provider call may have succeeded (and incurred token
                     # cost) before local parsing/validation raised; attach the
