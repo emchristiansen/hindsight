@@ -23,13 +23,14 @@ import math
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from itertools import combinations
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
 
 import asyncpg
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -49,6 +50,7 @@ from ..llm_trace import (
 )
 from ..llm_wrapper import sanitize_llm_output
 from ..memories import StoredMemory, get_memories
+from ..memories.base import UnconsolidatedHead
 from ..memory_engine import Budget, fq_table
 from ..prompt_utils import truncate_context_for_prompt
 from ..retain import embedding_utils
@@ -1305,14 +1307,32 @@ def _merge_max(a: "datetime | str | None", b: "datetime | str | None") -> "datet
     return a if b is None else b if a is None else max(a, b)
 
 
-#: How many rounds' worth of candidates the fair fetch looks at before choosing one round.
-#: Whatever the window misses, the next round sees, so this trades a bigger read for fairness
-#: rather than for correctness.
-#: ponytail: fixed factor, make it configurable if a bank's groups are wider than 5 rounds.
+class _GroupedCandidate(Protocol):
+    """What choosing a round reads: the grouping and ordering fields of a full row or of a head."""
+
+    @property
+    def tags(self) -> list[str]: ...
+    @property
+    def observation_scopes(self) -> Any: ...
+    @property
+    def created_at(self) -> datetime | None: ...
+
+
+_Candidate = TypeVar("_Candidate", bound=_GroupedCandidate)
+
+
+def _oldest_first(memories: Iterable[_Candidate]) -> list[_Candidate]:
+    return sorted(memories, key=lambda m: (m.created_at is None, m.created_at))
+
+
+#: How many rounds' worth of candidates the fair fetch looks at before choosing one round,
+#: for a store that cannot list each group's oldest facts (``find_unconsolidated_group_heads``
+#: returns ``None``). Whatever the window misses, the next round sees, so this trades a bigger
+#: read for fairness rather than for correctness.
 _FAIR_FETCH_OVERFETCH = 5
 
 
-def _fair_group_slice(memories: list[StoredMemory], limit: int, quota: int) -> list[StoredMemory]:
+def _fair_group_slice(memories: list[_Candidate], limit: int, quota: int) -> list[_Candidate]:
     """Oldest-first, but at most ``quota`` facts per consolidation group.
 
     ``memories`` must already be sorted oldest-first: groups are then visited in the order
@@ -1320,7 +1340,7 @@ def _fair_group_slice(memories: list[StoredMemory], limit: int, quota: int) -> l
     ``_consolidation_batch_key``, the same key the dispatcher groups by, so a round that
     holds N keys gives the dispatcher N groups to run in parallel.
     """
-    taken: list[StoredMemory] = []
+    taken: list[_Candidate] = []
     seen: defaultdict[tuple[str, ...], int] = defaultdict(int)
     for m in memories:
         key = _consolidation_batch_key({"tags": list(m.tags or []), "observation_scopes": m.observation_scopes})
@@ -1331,6 +1351,60 @@ def _fair_group_slice(memories: list[StoredMemory], limit: int, quota: int) -> l
         if len(taken) >= limit:
             break
     return taken
+
+
+async def _fetch_fair_round_from_heads(
+    conn,
+    store: Any,
+    bank_id: str,
+    fact_types: list[str],
+    limit: int,
+    scopes: list[list[str] | None],
+    quota: int,
+) -> list[StoredMemory] | None:
+    """The fair round chosen from every group's oldest facts, or ``None`` if there isn't one.
+
+    Each group's oldest ``quota`` facts are among the heads of the ``(tags, observation_scopes)``
+    pairs it is made of, so walking the heads oldest-first gives exactly the round the bounded
+    window would give if it covered the whole backlog: groups are visited by their oldest fact
+    and each still yields its facts oldest-first.
+
+    Only the chosen facts are then read in full, by a read that re-checks the candidate
+    predicates and the job's scopes, and a row is kept only at the ``updated_at`` its head was
+    read at. So a fact edited, retagged, consolidated, failed or deleted between the two reads is
+    left out, and every kept row's version — the one the write later re-checks — is the version
+    that was chosen. A fact left out this way is still read by a later round if it is still a
+    candidate.
+
+    ``[]`` means the heads were empty: no candidates. ``None`` means the store cannot list heads,
+    or every chosen fact was left out; the caller then takes its single-read window, so a round
+    invalidated between the reads is never mistaken for an empty backlog.
+    """
+    heads_by_id: dict[str, UnconsolidatedHead] = {}
+    for scope in scopes:
+        heads = await store.find_unconsolidated_group_heads(
+            conn=conn, fq_table=fq_table, bank_id=bank_id, fact_types=fact_types, per_partition=quota, scope_tags=scope
+        )
+        if heads is None:
+            return None
+        for h in heads:
+            heads_by_id.setdefault(h.unit_id, h)
+    chosen = _fair_group_slice(_oldest_first(heads_by_id.values()), limit, quota)
+    if not chosen:
+        return []
+    current = await store.find_unconsolidated_by_ids(
+        conn=conn,
+        fq_table=fq_table,
+        bank_id=bank_id,
+        fact_types=fact_types,
+        unit_ids=[h.unit_id for h in chosen],
+        scopes=scopes,
+    )
+    if current is None:
+        return None
+    full = {m.unit_id: m for m in current}
+    kept = [full[h.unit_id] for h in chosen if h.unit_id in full and full[h.unit_id].updated_at == h.updated_at]
+    return kept or None
 
 
 async def _fetch_unconsolidated_rows(
@@ -1358,21 +1432,29 @@ async def _fetch_unconsolidated_rows(
     per group, leaving enough distinct groups in the round to fill the parallel slots. Facts
     are still consumed oldest-first *within* a group, which is the ordering consolidation
     actually depends on.
+
+    A backlog retained in bursts keeps each group's facts together in time, so the oldest few
+    rounds can hold one group however many others are waiting, and the round then runs one
+    group serially at any parallelism. A store that can list each partition's oldest facts
+    therefore chooses from every group's oldest facts instead of from a window.
     """
     store = get_memories()
     scopes: list[list[str] | None] = list(observation_scopes) if observation_scopes else [None]
     fair = llm_parallelism > 1
-    read_limit = limit * _FAIR_FETCH_OVERFETCH if fair else limit
-    by_id: dict[str, Any] = {}
-    for scope in scopes:
-        for m in await store.find_unconsolidated(
-            conn=conn, fq_table=fq_table, bank_id=bank_id, fact_types=fact_types, limit=read_limit, scope_tags=scope
-        ):
-            by_id.setdefault(m.unit_id, m)
-    oldest_first = sorted(by_id.values(), key=lambda m: (m.created_at is None, m.created_at))
-    ordered = (
-        _fair_group_slice(oldest_first, limit, math.ceil(limit / llm_parallelism)) if fair else oldest_first[:limit]
+    quota = math.ceil(limit / llm_parallelism)
+    ordered: list[StoredMemory] | None = (
+        await _fetch_fair_round_from_heads(conn, store, bank_id, fact_types, limit, scopes, quota) if fair else None
     )
+    if ordered is None:
+        read_limit = limit * _FAIR_FETCH_OVERFETCH if fair else limit
+        by_id: dict[str, Any] = {}
+        for scope in scopes:
+            for m in await store.find_unconsolidated(
+                conn=conn, fq_table=fq_table, bank_id=bank_id, fact_types=fact_types, limit=read_limit, scope_tags=scope
+            ):
+                by_id.setdefault(m.unit_id, m)
+        oldest_first = _oldest_first(by_id.values())
+        ordered = _fair_group_slice(oldest_first, limit, quota) if fair else oldest_first[:limit]
     return [
         {
             "id": uuid.UUID(m.unit_id),

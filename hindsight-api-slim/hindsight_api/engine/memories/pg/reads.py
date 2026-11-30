@@ -40,7 +40,7 @@ from ...search.tags import (
     build_tags_where_clause_simple,
     tag_clause_is_index_only,
 )
-from ..base import MemoryScopeWatermark, ScanPage, StoredMemory
+from ..base import MemoryScopeWatermark, ScanPage, StoredMemory, UnconsolidatedHead
 
 # The `memory_units` projection every read here shares. Superset of the by-id
 # SELECT the recall source-facts path used (text/fact_type/context/timestamps/
@@ -401,6 +401,117 @@ async def find_unconsolidated(
         WHERE {" AND ".join(where)}
         ORDER BY created_at ASC
         LIMIT ${len(params)}
+        """,
+        *params,
+    )
+    return [_stored_from_row(row) for row in rows]
+
+
+async def find_unconsolidated_group_heads(
+    *,
+    conn,
+    fq_table: Callable[[str], str],
+    bank_id: str,
+    fact_types: list[str],
+    per_partition: int,
+    scope_tags: list[str] | None = None,
+) -> list[UnconsolidatedHead]:
+    """The oldest ``per_partition`` candidates of every distinct ``(tags, observation_scopes)``.
+
+    Same predicates as :func:`find_unconsolidated`. Only the columns that place a candidate in
+    a consolidation group and order it are read, never the fact text.
+
+    ``"shared"`` candidates form one partition whatever their tags: they all write the one
+    untagged scope and so form one consolidation group, and a bank can hold thousands of tag
+    sets under it. A partition may be coarser than ``(tags, observation_scopes)`` only when
+    every row in it has the same consolidation group; otherwise a group's oldest facts could
+    fall outside the heads.
+    """
+    where = [
+        "bank_id = $1",
+        "consolidated_at IS NULL",
+        "consolidation_failed_at IS NULL",
+    ]
+    params: list[Any] = [bank_id]
+    if fact_types:
+        params.append(list(fact_types))
+        where.append(f"fact_type = ANY(${len(params)})")
+    if scope_tags:
+        params.append(list(scope_tags))
+        where.append(f"tags @> ${len(params)}::varchar[]")
+    params.append(per_partition)
+
+    rows = await conn.fetch(
+        f"""
+        SELECT id, created_at, updated_at, tags, observation_scopes
+        FROM (
+            SELECT id, created_at, updated_at, tags, observation_scopes,
+                   row_number() OVER (
+                       PARTITION BY
+                           CASE WHEN observation_scopes = '"shared"'::jsonb THEN NULL ELSE tags END,
+                           observation_scopes
+                       ORDER BY created_at ASC, id ASC
+                   ) AS partition_rank
+            FROM {fq_table("memory_units")}
+            WHERE {" AND ".join(where)}
+        ) AS ranked
+        WHERE partition_rank <= ${len(params)}
+        """,
+        *params,
+    )
+    return [
+        UnconsolidatedHead(
+            unit_id=str(row["id"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            tags=list(row["tags"] or []),
+            observation_scopes=_as_json(row["observation_scopes"]),
+        )
+        for row in rows
+    ]
+
+
+def _candidate_where(params: list[Any], fact_types: list[str], scopes: list[list[str] | None]) -> list[str]:
+    """The consolidation candidate predicates, appending their parameters after ``bank_id``.
+
+    Never consolidated, never failed, matching ``fact_types``, and ``scopes`` OR'd as
+    ``tags @> scope`` containment; an unscoped entry (``None``) matches every row.
+    """
+    where = ["bank_id = $1", "consolidated_at IS NULL", "consolidation_failed_at IS NULL"]
+    if fact_types:
+        params.append(list(fact_types))
+        where.append(f"fact_type = ANY(${len(params)})")
+    if not any(scope is None for scope in scopes):
+        clauses: list[str] = []
+        for scope in scopes:
+            params.append(list(scope or []))
+            clauses.append(f"tags @> ${len(params)}::varchar[]")
+        if clauses:
+            where.append("(" + " OR ".join(clauses) + ")")
+    return where
+
+
+async def find_unconsolidated_by_ids(
+    *,
+    conn,
+    fq_table: Callable[[str], str],
+    bank_id: str,
+    fact_types: list[str],
+    unit_ids: list[str],
+    scopes: list[list[str] | None],
+) -> list[StoredMemory]:
+    """Those of ``unit_ids`` still matching the candidate predicates, as full rows."""
+    ids = _as_uuids(unit_ids)
+    if not ids:
+        return []
+    params: list[Any] = [bank_id]
+    where = _candidate_where(params, fact_types, scopes)
+    params.append(ids)
+    rows = await conn.fetch(
+        f"""
+        SELECT {_MEMORY_COLUMNS}
+        FROM {fq_table("memory_units")}
+        WHERE {" AND ".join(where)} AND id = ANY(${len(params)}::uuid[])
         """,
         *params,
     )
@@ -879,6 +990,8 @@ __all__ = [
     "any_memory_updated_since_batch",
     "count_memories",
     "find_unconsolidated",
+    "find_unconsolidated_by_ids",
+    "find_unconsolidated_group_heads",
     "get_memories",
     "latest_memory_write_at",
     "list_tags",

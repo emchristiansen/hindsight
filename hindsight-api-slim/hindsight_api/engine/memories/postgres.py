@@ -55,6 +55,7 @@ from .base import (
     SemanticBm25Result,
     StoredMemory,
     TypedMemoryScope,
+    UnconsolidatedHead,
 )
 from .pg import admin as pg_admin
 from .pg import banks as pg_banks
@@ -426,6 +427,44 @@ class PostgresMemories(MemoriesExtension):
             fact_types=fact_types,
             limit=limit,
             scope_tags=scope_tags,
+        )
+
+    async def find_unconsolidated_group_heads(
+        self,
+        *,
+        conn,
+        fq_table,
+        bank_id: str,
+        fact_types: list[str],
+        per_partition: int,
+        scope_tags: list[str] | None = None,
+    ) -> list[UnconsolidatedHead]:
+        return await reads.find_unconsolidated_group_heads(
+            conn=conn,
+            fq_table=fq_store_table,
+            bank_id=bank_id,
+            fact_types=fact_types,
+            per_partition=per_partition,
+            scope_tags=scope_tags,
+        )
+
+    async def find_unconsolidated_by_ids(
+        self,
+        *,
+        conn,
+        fq_table,
+        bank_id: str,
+        fact_types: list[str],
+        unit_ids: list[str],
+        scopes: list[list[str] | None],
+    ) -> list[StoredMemory]:
+        return await reads.find_unconsolidated_by_ids(
+            conn=conn,
+            fq_table=fq_store_table,
+            bank_id=bank_id,
+            fact_types=fact_types,
+            unit_ids=unit_ids,
+            scopes=scopes,
         )
 
     async def count_unconsolidated(

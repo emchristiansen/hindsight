@@ -343,6 +343,22 @@ class StoredMemory:
     attachment_ids: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class UnconsolidatedHead:
+    """Just enough of an unconsolidated candidate to choose a consolidation round.
+
+    The consolidator groups candidates by ``tags`` and ``observation_scopes`` and orders
+    them by ``created_at``; the full rows are read only for the facts it then picks, and only
+    a row still at this ``updated_at`` is the fact that was picked.
+    """
+
+    unit_id: str
+    created_at: datetime | None
+    updated_at: datetime | None
+    tags: list[str]
+    observation_scopes: list | str | None
+
+
 @dataclass
 class MemoryPatch:
     """A partial update to one memory. Unset fields are left alone.
@@ -1917,6 +1933,49 @@ class MemoriesExtension(Extension, ABC):
         ``scope_tags`` restricts to memories carrying *every* one of them, the
         same containment the SQL ``tags @> scope`` expresses.
         """
+
+    async def find_unconsolidated_group_heads(
+        self,
+        *,
+        conn,
+        fq_table,
+        bank_id: str,
+        fact_types: list[str],
+        per_partition: int,
+        scope_tags: list[str] | None = None,
+    ) -> list[UnconsolidatedHead] | None:
+        """The oldest ``per_partition`` candidates of every ``(tags, observation_scopes)`` partition.
+
+        Same candidates as :meth:`find_unconsolidated` — never consolidated, never failed,
+        matching ``fact_types`` and ``scope_tags`` — but taken from the front of *each* distinct
+        ``(tags, observation_scopes)`` pair across the whole backlog rather than from the front
+        of the backlog as a whole. Every consolidation group is a union of such pairs, so these
+        heads hold each group's own oldest ``per_partition`` facts however old the group is.
+        A store may merge pairs that always share a consolidation group into one partition.
+
+        ``None`` means this store cannot answer; the consolidator then keeps its bounded
+        oldest-first window.
+        """
+        return None
+
+    async def find_unconsolidated_by_ids(
+        self,
+        *,
+        conn,
+        fq_table,
+        bank_id: str,
+        fact_types: list[str],
+        unit_ids: list[str],
+        scopes: list[list[str] | None],
+    ) -> list[StoredMemory] | None:
+        """Those of ``unit_ids`` that are still candidates, as full rows.
+
+        Same predicates as :meth:`find_unconsolidated` — never consolidated, never failed,
+        matching ``fact_types`` — with ``scopes`` OR'd as ``tags`` containment (``[None]`` for
+        unscoped), checked at this read. A row that stopped matching since it was chosen is
+        absent. ``None`` means this store cannot answer.
+        """
+        return None
 
     async def count_unconsolidated(
         self,
