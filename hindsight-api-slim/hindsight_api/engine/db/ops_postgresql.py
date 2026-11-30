@@ -16,6 +16,7 @@ from .ops import (
     TagListingParts,
     UpdatedWindow,
     bank_serialization_sql,
+    claim_rank_sql,
     key_serialization_sql,
     memory_unit_columns,
 )
@@ -1780,8 +1781,8 @@ class PostgreSQLOps(DataAccessOps):
             limit,
         )
 
-    async def _claim_shared_tasks(self, conn, table, claimed_ids, limit, bank_cursor) -> list:
-        """Claim the shared pool: one row for the bank whose turn it is, rest by age.
+    async def _claim_shared_tasks(self, conn, table, claimed_ids, limit, bank_cursor, inherit_turn) -> list:
+        """Claim the shared pool: one row for the bank whose turn it is, the rest by lane load, then age.
 
         Deficit round robin (Shreedhar & Varghese) with a quantum of one slot.
         Every operation costs exactly one slot, so the deficit counter the
@@ -1793,10 +1794,15 @@ class PostgreSQLOps(DataAccessOps):
         range can discover it.
 
         Both tiers are one statement on purpose. ``rot`` is a bounded seek and
-        ``fifo`` is the claim query that was always here, so the fairness costs
-        no extra round trip; measured at 50k pending rows, 0.10 ms against
-        0.02 ms for the bare FIFO claim. Splitting them cost a statement on every
-        claim, for every schema, on every poll.
+        ``fifo`` is a bounded seek per bank and lane, so the fairness costs no
+        extra round trip. Before ``fifo`` was split by lane this measured 0.10 ms
+        at 50k pending rows, against 0.02 ms for the bare FIFO claim. Split, on a
+        12-bank schema with 30 rows processing and 4k to 200k bulk rows queued,
+        the statement executes in single-digit milliseconds on a busy host,
+        several times the unsplit statement's, and does not grow with the
+        backlog.
+        Splitting the tiers cost a statement on every claim, for every schema,
+        on every poll.
 
         ``fifo`` is also what makes the rotation safe at both ends:
 
@@ -1821,18 +1827,132 @@ class PostgreSQLOps(DataAccessOps):
         even though other rows are claimable, and losing the *rotation* row that
         way reads as an empty tier, so the cursor restarts the round early.
 
-        ``tier`` comes back in the rows so the caller can read the rotation's new
-        cursor off the result. Within the rotated bank the row is index-ordered
-        rather than that bank's oldest — sorting by ``created_at`` there would
-        need an index on ``(bank_id, created_at)`` and cost 12 s without one, and
-        per-key order is held by ``key_serialization_sql`` regardless.
+        ``tier`` and ``next_inherit`` come back in the rows so the caller can
+        read the rotation's new state off the result.
+
+        Within the bank whose turn it is, the slot goes to that bank's *non-bulk*
+        work first, so a bulk import into a bank cannot bury the bank's own live
+        writes the way it used to bury other banks' (#3861 one level down).
+        ``scheduling_class`` is ``'bulk'`` only on rows a submitter declared bulk;
+        ``'standard'`` and NULL (rows queued before the column existed, whose
+        provenance is unknown) are both non-bulk.
+
+        The rotation shares *claims*, not *slots*. Behind its one row the
+        ``fifo`` tier used to fill the pool oldest-first across both lanes, and a
+        bulk import is the oldest work there is: every slot the rotation did not
+        take went to it. Its rows also run longest, so they piled up in the
+        slots. Measured live on 2026-11-07: live work won 121 of 162 claims in
+        an hour yet held 5 of 30 slots, and it completed ~1.8 operations a minute
+        against ~4.1 arriving. So ``fifo`` now ranks each lane's candidates by
+        that lane's *load*, then by age:
+
+          load = the lane's executions already running
+               + the lane's rotation row in this claim, if any
+               + the candidate's rank among its lane's candidates in this claim
+
+        A slot runs one *execution*, not one row: the poller folds up to 16
+        queued retains of a document into the row it claims, and all of them
+        go ``processing`` together. Counting rows would charge a 17-row fold as
+        17 slots; with six bulk executions beside it, a claim would then give
+        every free slot to bulk although each lane holds a comparable share.
+        So ``in_flight`` counts executions. ``key_serialization_sql`` lets a key
+        run only when none of its peers is ``processing``, so the processing
+        rows of one (bank, operation type, key) are always exactly one
+        execution, and a row without a key is one on its own.
+
+        The execution belongs to the lane of its primary, the row the claim
+        chose, because that is the lane whose share the claim spent; a fold can
+        carry peers of the other lane, which then ride in that slot at no cost
+        to their own. The lane is *recorded*, not inferred from the rows still
+        processing: :meth:`mark_operations_processing` stamps each chosen row's
+        own lane in ``execution_lane``, and :meth:`mark_folded_peers_processing`
+        copies the primary's onto its peers in the same transaction. Inferring
+        it fails twice over. The fold reads its peers in a later statement
+        than the claim, so a peer older than the primary can become visible in
+        between and be folded in behind it; the oldest member is then not the
+        primary. And the worker settles a fold one member at a time, primary
+        first, so for a while the execution is held by its peers alone. The
+        recorded lane is the same on every member, so whichever remain give it.
+        A row left processing from before the column existed has no record and
+        counts in its own lane.
+
+        The last term is what makes a batch split: ordering a batch by one
+        snapshot count would give every row to whichever lane was lighter, and
+        a claim with eight free slots would overshoot by seven. With it the
+        slots are dealt one at a time to the lighter lane, so a claim lands the
+        lanes as close to equal as its size allows. Within a lane the rank
+        follows age, so each lane still drains oldest-first.
+
+        It stays work-conserving: a lane with nothing claimable has no
+        candidates, so the other lane takes every slot, whatever its load —
+        there is no cap and no slot is held open. The lanes count equally;
+        there is no tuned weight, and bulk keeps every slot live does not use.
+        Executions are counted across all workers, since the slots are what
+        the lanes share. Consolidation is left out, as from every candidate
+        here: its own query claims it.
+
+        Each claim moves the lanes toward equal counts; it does not guarantee
+        them. The rotation row is taken first whatever its lane, so a one-slot
+        claim can still go to the heavier lane. A candidate lost to the
+        re-check is not re-ranked, so its lane's rotation credit can outlive
+        it. Claims that run at once see the same counts and can deal their
+        batches toward the same lane; the next claim, which sees the rows they
+        took, deals back toward the lighter one.
+
+        ``fifo`` reads each lane through the rotation index, bank by bank. The
+        banks with pending work are found by a skip scan on ``bank_id``, one
+        seek per bank, and each bank's and lane's oldest ``limit`` claimable
+        rows are merged. One global scan per lane would read every older row of
+        the other lane first: 4.1 ms and ~1,800 buffers for the live lane at
+        the measured backlog, against 0.45 ms for the bank walk, and an
+        import's whole size in general. The bank walk reads ``limit`` rows per
+        bank and lane instead, at the
+        cost of a seek per bank with pending work.
+
+        Non-bulk work in a bank comes in two kinds, and each gets its own turn,
+        because serving either through the other lets one stall the other:
+
+        * *Direct*: the bank's oldest non-bulk row that is claimable now.
+        * *Inherited*: a non-bulk row that ``key_serialization_sql`` holds behind
+          an older *bulk* peer for its document — the head of what may be a
+          long chain. Skipping it would leave it behind the whole bulk backlog
+          after all, so it lends its turn to that peer (priority inheritance):
+          the head of the oldest such row's key, the one row the key lets run,
+          whose run folds or unblocks it in submission order. Per-key order is
+          never bypassed. A non-bulk head needs no lending: it is a direct row
+          itself, older than the row it holds.
+
+        A bank's turn serves its direct row; failing that, its inherited head;
+        failing both, its oldest claimable bulk row, so a bank with only bulk
+        work keeps its place and the claim stays work-conserving. When the turn
+        served a direct row while an inherited head was also waiting, the bank
+        is owed a second turn for that head, and ``next_inherit`` asks the
+        caller to give it on the next claim (``inherit_turn``) before the walk
+        moves past the bank — two virtual queues per bank in the same round
+        robin. A bank therefore takes at most two rotation turns a round, the
+        second only while a live row waits on a bulk peer, so another bank's
+        turn comes round at worst half as often. The previous single queue
+        served the oldest non-bulk row either way, inheriting when it was
+        blocked, so a live row that was free to run waited for every bulk peer
+        of an older blocked row's document: with a 53-row chain and 16-peer
+        folds, four turns instead of one. Now a free
+        row's wait counts only the bank's older claimable non-bulk rows, and a
+        blocked row's chain still advances a head (and its fold) every round.
+
+        Each lookup is a seek on ``idx_async_operations_claim_rotation``
+        (pending rows by bank, :func:`claim_rank_sql`, age), so ordering by age
+        inside the bank costs no scan. The turn's bank reaches them as a scalar
+        subquery, not a join: joined, the planner scans the whole pending index
+        and filters by bank instead of seeking to it.
         """
-        params: list = [bank_cursor]
+        params: list = [bank_cursor, inherit_turn]
         exclusion = ""
-        idx = 2
+        waiter_exclusion = ""
+        idx = 3
 
         if claimed_ids:
             exclusion = f" AND o.operation_id != ALL(${idx}::uuid[])"
+            waiter_exclusion = f" AND w.operation_id != ALL(${idx}::uuid[])"
             params.append(claimed_ids)
             idx += 1
 
@@ -1843,32 +1963,149 @@ class PostgreSQLOps(DataAccessOps):
               AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
               AND {bank_serialization_sql(table, "o")}
               AND {key_serialization_sql(table, "o")}{exclusion}"""
+        bank = "(SELECT bank_id FROM rot_bank)"
+
+        def direct(bank: str) -> str:
+            return f"""(SELECT o.operation_id
+                FROM {table} o
+                WHERE o.bank_id = {bank}
+                  AND {claim_rank_sql("o")} = 0
+                  AND {claimable}
+                ORDER BY o.created_at
+                LIMIT 1)"""
+
+        def inherited(bank: str) -> str:
+            # The oldest non-bulk row whose key's head — its oldest ready peer,
+            # the one row key_serialization_sql admits — is bulk, mapped to that
+            # head. A non-bulk head needs no lending: it is itself a direct row,
+            # older than the row it blocks. A row whose key has a run in flight
+            # is skipped, since no claim can help it; a head already taken by
+            # this claim fails the outer recheck.
+            return f"""(SELECT head.operation_id
+                FROM {table} w
+                CROSS JOIN LATERAL (
+                    SELECT h.operation_id, {claim_rank_sql("h")} AS rank
+                    FROM {table} h
+                    WHERE h.bank_id = w.bank_id
+                      AND h.serialization_key = w.serialization_key
+                      AND h.operation_type = w.operation_type
+                      AND h.status = 'pending'
+                      AND h.task_payload IS NOT NULL
+                      AND (h.next_retry_at IS NULL OR h.next_retry_at <= NOW())
+                    ORDER BY h.created_at, h.operation_id
+                    LIMIT 1
+                ) head
+                WHERE w.bank_id = {bank}
+                  AND w.status = 'pending'
+                  AND w.task_payload IS NOT NULL
+                  AND {claim_rank_sql("w")} = 0
+                  AND w.operation_type != 'consolidation'
+                  AND (w.next_retry_at IS NULL OR w.next_retry_at <= NOW())
+                  AND {bank_serialization_sql(table, "w")}
+                  AND w.serialization_key IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {table} busy
+                      WHERE busy.bank_id = w.bank_id
+                        AND busy.serialization_key = w.serialization_key
+                        AND busy.operation_type = w.operation_type
+                        AND busy.status = 'processing'
+                  )
+                  AND head.rank = 1{waiter_exclusion}
+                ORDER BY w.created_at
+                LIMIT 1)"""
+
+        bulk = f"""(SELECT o.operation_id
+                FROM {table} o
+                WHERE o.bank_id = {bank}
+                  AND {claim_rank_sql("o")} = 1
+                  AND {claimable}
+                ORDER BY o.created_at
+                LIMIT 1)"""
 
         return await conn.fetch(
             f"""
-            WITH rot AS (
-                SELECT o.operation_id, 0 AS tier, o.created_at
+            WITH RECURSIVE rot_bank AS (
+                SELECT o.bank_id
                 FROM {table} o
                 WHERE {claimable}
                   AND o.bank_id > $1
                 ORDER BY o.bank_id
                 LIMIT 1
-            ), fifo AS (
-                SELECT o.operation_id, 1 AS tier, o.created_at
+            ), owed AS (
+                SELECT CASE WHEN $2::boolean THEN {inherited("$1")} END AS operation_id
+            ), lane AS (
+                SELECT {direct(bank)} AS direct_id, {inherited(bank)} AS inherited_id
+            ), rot_pick AS (
+                SELECT COALESCE(owed.operation_id, lane.direct_id, lane.inherited_id, {bulk}) AS operation_id,
+                       (owed.operation_id IS NULL
+                        AND lane.direct_id IS NOT NULL
+                        AND lane.inherited_id IS NOT NULL
+                        AND lane.inherited_id != lane.direct_id) AS next_inherit
+                FROM owed, lane
+            ), rot AS (
+                SELECT o.operation_id, 0 AS tier, o.created_at, p.next_inherit,
+                       {claim_rank_sql("o")} AS lane, 0::bigint AS load
+                FROM rot_pick p
+                JOIN {table} o ON o.operation_id = p.operation_id
+            ), executions AS (
+                SELECT DISTINCT ON (
+                           o.bank_id, o.operation_type, o.serialization_key,
+                           CASE WHEN o.serialization_key IS NULL THEN o.operation_id END
+                       )
+                       COALESCE(o.execution_lane, {claim_rank_sql("o")}) AS lane
                 FROM {table} o
-                WHERE {claimable}
-                  AND NOT EXISTS (SELECT 1 FROM rot WHERE rot.operation_id = o.operation_id)
-                ORDER BY o.created_at
-                LIMIT ${idx}
+                WHERE o.status = 'processing'
+                  AND o.operation_type != 'consolidation'
+                ORDER BY o.bank_id, o.operation_type, o.serialization_key,
+                         CASE WHEN o.serialization_key IS NULL THEN o.operation_id END,
+                         o.created_at, o.operation_id
+            ), in_flight AS (
+                SELECT lane, COUNT(*) AS n FROM executions GROUP BY lane
+            ), banks AS (
+                (SELECT o.bank_id
+                 FROM {table} o
+                 WHERE o.status = 'pending' AND o.task_payload IS NOT NULL
+                 ORDER BY o.bank_id
+                 LIMIT 1)
+                UNION ALL
+                SELECT (SELECT o.bank_id
+                        FROM {table} o
+                        WHERE o.status = 'pending' AND o.task_payload IS NOT NULL
+                          AND o.bank_id > banks.bank_id
+                        ORDER BY o.bank_id
+                        LIMIT 1)
+                FROM banks
+                WHERE banks.bank_id IS NOT NULL
+            ), fifo_pool AS (
+                SELECT h.operation_id, h.created_at, lanes.lane
+                FROM banks
+                CROSS JOIN (VALUES (0), (1)) AS lanes(lane)
+                CROSS JOIN LATERAL (
+                    SELECT o.operation_id, o.created_at
+                    FROM {table} o
+                    WHERE o.bank_id = banks.bank_id
+                      AND {claim_rank_sql("o")} = lanes.lane
+                      AND {claimable}
+                      AND NOT EXISTS (SELECT 1 FROM rot WHERE rot.operation_id = o.operation_id)
+                    ORDER BY o.created_at
+                    LIMIT ${idx}
+                ) h
+                WHERE banks.bank_id IS NOT NULL
+            ), fifo AS (
+                SELECT f.operation_id, 1 AS tier, f.created_at, FALSE AS next_inherit, f.lane,
+                       COALESCE((SELECT i.n FROM in_flight i WHERE i.lane = f.lane), 0)
+                       + (SELECT COUNT(*) FROM rot WHERE rot.lane = f.lane)
+                       + ROW_NUMBER() OVER (PARTITION BY f.lane ORDER BY f.created_at, f.operation_id) AS load
+                FROM fifo_pool f
             ), cand AS (
                 SELECT * FROM rot UNION ALL SELECT * FROM fifo
             )
             SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count,
-                   o.serialization_key, o.bank_id, c.tier
+                   o.serialization_key, o.bank_id, c.tier, c.next_inherit
             FROM cand c
             JOIN {table} o ON o.operation_id = c.operation_id
             WHERE {claimable}
-            ORDER BY c.tier, c.created_at
+            ORDER BY c.tier, c.load, c.created_at, c.operation_id
             LIMIT ${idx}
             FOR UPDATE OF o SKIP LOCKED
             """,
@@ -1884,11 +2121,13 @@ class PostgreSQLOps(DataAccessOps):
         shared_limit,
         *,
         bank_cursor="",
+        inherit_turn=False,
         consolidation_bank_priority=None,
     ):
         all_rows = []
         claimed_ids = []
         next_bank_cursor = bank_cursor
+        next_inherit_turn = inherit_turn
 
         def _collect(rows) -> int:
             """Record a claim query's rows, and report how many it returned."""
@@ -1919,14 +2158,19 @@ class PostgreSQLOps(DataAccessOps):
         remaining_shared = shared_limit
         if remaining_shared > 0:
             # 2a. Non-consolidation tasks: one row for the bank the rotation is
-            # up to (#3861), the rest oldest-first, in one statement.
+            # up to (#3861), the rest to the lighter lane and oldest-first
+            # within it, in one statement.
             # graph_maintenance stays in this created_at-ordered query — see
             # bank_serialization_sql for why it is a predicate rather than a
             # phase of its own.
-            shared_rows = await self._claim_shared_tasks(conn, table, claimed_ids, remaining_shared, bank_cursor)
+            shared_rows = await self._claim_shared_tasks(
+                conn, table, claimed_ids, remaining_shared, bank_cursor, inherit_turn
+            )
             # An empty rotation tier means no bank sorts after the cursor: the
             # round is over, so the next claim starts from the beginning.
-            next_bank_cursor = next((row["bank_id"] for row in shared_rows if row["tier"] == 0), "")
+            rotation = next((row for row in shared_rows if row["tier"] == 0), None)
+            next_bank_cursor = rotation["bank_id"] if rotation else ""
+            next_inherit_turn = bool(rotation and rotation["next_inherit"])
             remaining_shared -= _collect(shared_rows)
 
             # 2b. Consolidation tasks (with bank-serialization + optional priority)
@@ -1942,13 +2186,13 @@ class PostgreSQLOps(DataAccessOps):
                 )
 
         if not all_rows:
-            return ClaimedOperations(rows=[], next_bank_cursor=next_bank_cursor)
+            return ClaimedOperations(rows=[], next_bank_cursor=next_bank_cursor, next_inherit_turn=next_inherit_turn)
 
         # Mark all claimed rows as processing
         operation_ids = [row["operation_id"] for row in all_rows]
         await self.mark_operations_processing(conn, table, worker_id, operation_ids)
 
-        return ClaimedOperations(rows=all_rows, next_bank_cursor=next_bank_cursor)
+        return ClaimedOperations(rows=all_rows, next_bank_cursor=next_bank_cursor, next_inherit_turn=next_inherit_turn)
 
     async def mark_operations_processing(
         self,
@@ -1961,13 +2205,54 @@ class PostgreSQLOps(DataAccessOps):
             return
         await conn.execute(
             f"""
-            UPDATE {table}
-            SET status = 'processing', worker_id = $1, claimed_at = now(), updated_at = now()
-            WHERE operation_id = ANY($2)
+            UPDATE {table} o
+            SET status = 'processing', worker_id = $1, claimed_at = now(), updated_at = now(),
+                execution_lane = {claim_rank_sql("o")}
+            WHERE o.operation_id = ANY($2)
             """,
             worker_id,
             operation_ids,
         )
+
+    async def mark_folded_peers_processing(
+        self,
+        conn: DatabaseConnection,
+        table: str,
+        worker_id: str,
+        peer_ids: list,
+        primary_id,
+    ) -> None:
+        if not peer_ids:
+            return
+        # The primary's lane is read from the row claim_tasks just wrote, in
+        # this transaction, so the peers can only ever copy the lane the claim
+        # chose. A primary that is not this worker's processing row matches
+        # nothing, and no peer is touched.
+        updated = await conn.fetchval(
+            f"""
+            WITH marked AS (
+                UPDATE {table} o
+                SET status = 'processing', worker_id = $1, claimed_at = now(), updated_at = now(),
+                    execution_lane = p.execution_lane
+                FROM {table} p
+                WHERE p.operation_id = $3
+                  AND p.status = 'processing'
+                  AND p.worker_id = $1
+                  AND p.execution_lane IS NOT NULL
+                  AND o.operation_id = ANY($2)
+                RETURNING 1
+            )
+            SELECT count(*) FROM marked
+            """,
+            worker_id,
+            peer_ids,
+            primary_id,
+        )
+        if updated != len(peer_ids):
+            raise RuntimeError(
+                f"folding into {primary_id} marked {updated} of {len(peer_ids)} peers; "
+                "the primary is not this worker's claimed row"
+            )
 
     async def fetch_foldable_retain_peers(
         self,

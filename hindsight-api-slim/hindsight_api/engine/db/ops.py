@@ -151,6 +151,23 @@ def key_serialization_sql(table: str, alias: str) -> str:
     """
 
 
+def claim_rank_sql(alias: str) -> str:
+    """SQL expression ranking a queued row for its bank's rotation turn: 0 non-bulk, 1 bulk.
+
+    ``scheduling_class`` is ``'bulk'`` only where a submitter declared it; rows
+    marked ``'standard'`` and rows queued before the column existed (NULL,
+    provenance unknown) both rank 0, so unknown work is never presumed bulk.
+
+    An integer rather than a boolean on purpose: the planner normalises
+    ``NOT (x IS NOT DISTINCT FROM 'bulk')`` into a different expression before
+    matching indexes, so a boolean form can serve only one of the two lookups.
+    ``rank = 0`` and ``rank = 1`` are both plain equalities on this exact text,
+    which ``idx_async_operations_claim_rotation`` (alembic f3b9d2c71a46) indexes
+    verbatim — change one and the other must change with it.
+    """
+    return f"(CASE WHEN {alias}.scheduling_class = 'bulk' THEN 1 ELSE 0 END)"
+
+
 _BANK_SERIALIZED_OPERATION_TYPES = ("graph_maintenance", "consolidation")
 
 
@@ -266,12 +283,18 @@ class ClaimedOperations:
     """
 
     rows: list[ResultRow]
-    """Claimed rows, rotation row first, then oldest-first."""
+    """Claimed rows, rotation row first, then by lane load and age."""
 
     next_bank_cursor: str
     """Bank served by the rotation, to claim past next time. Empty string starts
     a new round — which is what an empty rotation tier means: no bank sorts after
     the cursor any more."""
+
+    next_inherit_turn: bool = False
+    """Whether the next claim owes ``next_bank_cursor``'s bank its inheritance
+    turn before the rotation moves past it: set when that bank's turn served a
+    directly claimable non-bulk row while one of its blocked non-bulk rows was
+    waiting on a peer to run first. Always False with an empty cursor."""
 
 
 @dataclass
@@ -970,6 +993,7 @@ class DataAccessOps(ABC):
         shared_limit: int,
         *,
         bank_cursor: str = "",
+        inherit_turn: bool = False,
         consolidation_bank_priority: dict[str, int] | None = None,
     ) -> ClaimedOperations:
         """Claim pending tasks from the async_operations table.
@@ -983,18 +1007,28 @@ class DataAccessOps(ABC):
 
         The shared pool must additionally be claimed with one row taken for the
         bank after ``bank_cursor`` — deficit round robin with a quantum of one
-        slot, the rest of the pool still filled oldest-first. Without it,
-        claiming is a global FIFO and one bank mid-backfill holds every slot
-        until its queue drains, so a bank with a single queued write waits
-        behind the whole backlog (#3861). Both tiers belong in *one* statement:
-        the rotation is a bounded index seek, the backfill is the query that was
-        always there, and a separate seek would cost a round trip on every claim.
+        slot. Without it, claiming is a global FIFO and one bank mid-backfill
+        holds every slot until its queue drains, so a bank with a single queued
+        write waits behind the whole backlog (#3861). The rest of the pool is
+        dealt one slot at a time to the lighter of the two lanes (bulk and
+        non-bulk, by :func:`claim_rank_sql`), counting the executions each
+        already has running (a fold of queued retains is one), and oldest-first
+        within a lane. Filled oldest-first across lanes, a bulk import (always
+        the oldest work) took every slot the rotation did not, and as its rows
+        run longest it ended up holding the pool. A lane with nothing claimable
+        takes nothing, so the other takes every slot. Both tiers belong in *one* statement: each is a bounded
+        index seek, and a separate statement would cost a round trip on every
+        claim.
 
         Args:
             bank_cursor: Bank the rotation served last; the claim takes one row for
                 the first bank sorting after it. The empty string starts a round
                 from the beginning, and is also what a caller with no rotation
                 state passes.
+            inherit_turn: The previous claim's ``next_inherit_turn``. When True,
+                the rotation row is first sought in ``bank_cursor``'s own bank,
+                for the blocked row it still owes, before the walk moves past
+                it. A backend without the rotation ignores it and returns False.
             consolidation_bank_priority: Per-bank priority for consolidation scheduling.
                 Maps bank name patterns to integer priorities (higher = claimed first).
                 Patterns support ``*`` as wildcard (converted to SQL ``%`` for LIKE).
@@ -1040,10 +1074,33 @@ class DataAccessOps(ABC):
         worker_id: str,
         operation_ids: list,
     ) -> None:
-        """Claim the given pending operations for ``worker_id``.
+        """Claim the given pending operations for ``worker_id``, each as its own execution.
 
-        Used to fold peers into an execution that has already been claimed;
-        runs in the same transaction that locked them.
+        These are the rows a claim chose. Where the backend deals the shared
+        pool by lane, each row records its own lane as the lane its execution
+        holds (``execution_lane``); folded peers go through
+        :meth:`mark_folded_peers_processing` instead. Runs in the claim's
+        transaction.
+        """
+        ...
+
+    @abstractmethod
+    async def mark_folded_peers_processing(
+        self,
+        conn: DatabaseConnection,
+        table: str,
+        worker_id: str,
+        peer_ids: list,
+        primary_id,
+    ) -> None:
+        """Claim ``peer_ids`` for ``worker_id`` as members of ``primary_id``'s execution.
+
+        ``primary_id`` was claimed earlier in the same transaction by
+        :meth:`claim_tasks`, which locked it and the peers. Where the backend
+        deals the shared pool by lane, the peers record the primary's lane, not
+        their own: the execution holds one slot, and it is the slot the claim
+        chose for the primary. Raises if the primary is not this transaction's
+        processing row, before the caller hands the peers to the execution.
         """
         ...
 

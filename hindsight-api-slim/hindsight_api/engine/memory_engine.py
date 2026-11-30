@@ -22360,6 +22360,7 @@ class MemoryEngine(MemoryEngineInterface):
         strategy: str | None = None,
         operation_id: str | None = None,
         ingress_attachments: "Mapping[str, Sequence[str]] | None" = None,
+        bulk: bool = False,
     ) -> dict[str, Any]:
         """Submit a batch retain operation to run asynchronously.
 
@@ -22371,7 +22372,18 @@ class MemoryEngine(MemoryEngineInterface):
         operation and creates no new work, so a client that retries after a lost
         acknowledgement does not enqueue a duplicate. The parent primary key is
         the concurrency authority; no extra bookkeeping columns are needed.
+
+        ``bulk`` declares the submission a bulk import or backfill. The parent
+        and every child are queued with ``scheduling_class='bulk'``: they yield
+        each bank's rotation slot to that bank's non-bulk work, keep their
+        oldest-first place within the bulk lane, and share the remaining slots
+        with non-bulk work by load, so a large import cannot make live writes
+        wait behind it. The class is
+        written once here and never changes; retries, deferral and folding act
+        on the same rows. A replayed ``operation_id`` keeps the class of the
+        submission it resolves to.
         """
+        scheduling_class = "bulk" if bulk else "standard"
         await self._authenticate_tenant(request_context)
 
         # Run operation validator (bank access, credits, etc.) before queuing.
@@ -22538,14 +22550,16 @@ class MemoryEngine(MemoryEngineInterface):
                     )
                     await conn.execute(
                         f"""
-                        INSERT INTO {fq_table("async_operations")} (operation_id, bank_id, operation_type, result_metadata, status)
-                        VALUES ($1, $2, $3, $4, $5)
+                        INSERT INTO {fq_table("async_operations")}
+                            (operation_id, bank_id, operation_type, result_metadata, status, scheduling_class)
+                        VALUES ($1, $2, $3, $4, $5, $6)
                         """,
                         parent_operation_id,
                         bank_id,
                         "batch_retain",
                         json.dumps(parent_metadata.to_dict()),
                         "pending",  # Will be updated by status aggregation
+                        scheduling_class,
                     )
 
                     for i, sub_batch in enumerate(sub_batches, 1):
@@ -22594,8 +22608,8 @@ class MemoryEngine(MemoryEngineInterface):
                             f"""
                             INSERT INTO {fq_table("async_operations")}
                                 (operation_id, bank_id, operation_type, result_metadata, status,
-                                 task_payload, serialization_key)
-                            VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+                                 task_payload, serialization_key, scheduling_class)
+                            VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
                             """,
                             child_operation_id,
                             bank_id,
@@ -22608,6 +22622,9 @@ class MemoryEngine(MemoryEngineInterface):
                             # targets exactly one document has a document to be
                             # serialized on; NULL leaves it claimable freely.
                             child_metadata.document_id,
+                            # Children inherit the submission's class, so the
+                            # claim can tell a bulk import's rows from live work.
+                            scheduling_class,
                         )
                         deferred_child_payloads.append(full_payload)
         except Exception as e:

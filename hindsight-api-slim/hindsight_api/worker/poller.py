@@ -429,6 +429,10 @@ class WorkerPoller:
         # this worker has never claimed for, so only a range can discover it.
         # Empty string starts a round; claim_tasks resets to it at the end of one.
         self._next_bank_cursor: dict[str | None, str] = {}
+        # Whether that bank still owes its blocked non-bulk row an inheritance
+        # turn (see ClaimedOperations.next_inherit_turn). Carried beside the
+        # cursor, per schema, for the same reason the cursor is.
+        self._next_inherit_turn: dict[str | None, bool] = {}
         # Retention cleanup runs outside the claim loop. Keep one task per
         # poller so maintenance cannot overlap with itself or block slot refill.
 
@@ -731,12 +735,14 @@ class WorkerPoller:
                 reserved_limits,
                 shared_limit,
                 bank_cursor=self._next_bank_cursor.get(schema, ""),
+                inherit_turn=self._next_inherit_turn.get(schema, False),
                 consolidation_bank_priority=self._consolidation_bank_priority,
             )
             # Where the rotation got to. Carried across claims per schema, the
             # way _next_schema_idx is across tenants; the claim query itself
             # picks the bank, so this costs no extra statement to learn.
             self._next_bank_cursor[schema] = claimed.next_bank_cursor
+            self._next_inherit_turn[schema] = claimed.next_inherit_turn
             all_rows = claimed.rows
 
             if not all_rows:
@@ -841,11 +847,12 @@ class WorkerPoller:
                 FoldMemberRef(operation_id=m.operation_id, items_count=len(m.contents)).to_payload()
                 for m in plan.members
             ]
-            await self._backend.ops.mark_operations_processing(
+            await self._backend.ops.mark_folded_peers_processing(
                 conn,
                 table,
                 self._worker_id,
                 [p["operation_id"] for p in peer_rows if str(p["operation_id"]) in folded_ids],
+                row["operation_id"],
             )
             task_dict["contents"] = merged_contents
             task_dict["_fold_members"] = fold_members

@@ -1309,6 +1309,15 @@ class RetainRequest(BaseModel):
             "Reusing an id that belongs to a different operation returns HTTP 409. Ignored for synchronous retain."
         ),
     )
+    bulk: bool = Field(
+        default=False,
+        description=(
+            "Declare an async retain a bulk import or backfill. Its operations drain oldest-first among bulk "
+            "work, each bank's rotation slot goes to that bank's non-bulk work first, and the remaining slots "
+            "are shared between bulk and non-bulk work by how many each is already running, so a large import "
+            "does not make live writes wait behind it. Ignored for synchronous retain."
+        ),
+    )
 
     @field_validator("operation_id")
     @classmethod
@@ -10221,6 +10230,7 @@ def _register_routes(app: FastAPI):
                         request_context=request_context,
                         operation_id=request.operation_id,
                         ingress_attachments=ingress_attachments,
+                        bulk=request.bulk,
                     )
                     all_operation_ids.append(result["operation_id"])
                     total_items_count += result["items_count"]

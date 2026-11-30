@@ -1564,6 +1564,7 @@ class OracleOps(DataAccessOps):
         shared_limit,
         *,
         bank_cursor="",
+        inherit_turn=False,
         consolidation_bank_priority=None,
     ):
         all_rows = []
@@ -1641,6 +1642,18 @@ class OracleOps(DataAccessOps):
             worker_id,
             operation_ids,
         )
+
+    async def mark_folded_peers_processing(
+        self,
+        conn: DatabaseConnection,
+        table: str,
+        worker_id: str,
+        peer_ids: list,
+        primary_id,
+    ) -> None:
+        # No lanes here (see _claim_shared_tasks): a folded peer is claimed like
+        # any other row, and nothing records or reads an execution's lane.
+        await self.mark_operations_processing(conn, table, worker_id, peer_ids)
 
     async def fetch_foldable_retain_peers(
         self,
