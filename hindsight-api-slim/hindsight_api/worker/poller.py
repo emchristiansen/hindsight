@@ -793,6 +793,20 @@ class WorkerPoller:
         serialization_key = row["serialization_key"]
         if not serialization_key or row["operation_type"] != "retain":
             return []
+        if self._backend.backend_type == "postgresql" and any(
+            item.get("update_mode") == "append" for item in task_dict.get("contents", [])
+        ):
+            from ..engine.memories import get_memories
+
+            if not get_memories().store_owned_for(row["bank_id"]):
+                # A PG append receipt belongs to ONE immutable admitted payload.
+                # An ephemeral fold can change membership on retry and cannot share
+                # that identity. Keep the existing per-key serialization, but execute
+                # each operation on its own until fold recovery has durable semantics.
+                # Return before fetching/claiming peers: they must remain pending,
+                # not become processing under a primary that cannot execute them.
+                return []
+
         max_peers = max_fold_peers_for_retry(row["retry_count"] or 0)
         if max_peers <= 0:
             return []

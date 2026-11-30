@@ -6584,6 +6584,9 @@ class MemoryEngine(MemoryEngineInterface):
         # race each other — unlike the queued path, which still rejects
         # duplicates (see submit_async_retain).
 
+        if any("_operation_append_target" in item for item in contents):
+            raise ValueError("Operation append targets are internal execution state")
+
         # Validate update_mode=append requires document_id
         for item in contents:
             if item.get("update_mode") == "append" and not item.get("document_id"):
@@ -6602,6 +6605,14 @@ class MemoryEngine(MemoryEngineInterface):
                     "(store_document_text / HINDSIGHT_API_STORE_DOCUMENT_TEXT) is disabled: the prior "
                     "document text is not stored and cannot be appended to. Use update_mode='replace' instead."
                 )
+
+        # A retry must resolve its operation-bound append target before the splitter
+        # or orchestrator can use its own previously committed body as a fresh base.
+        from .retain.orchestrator import resolve_operation_append_targets
+
+        contents = await resolve_operation_append_targets(
+            await self._get_backend(), bank_id, contents, operation_id
+        )
 
         # Fold items that share an explicit document_id into one document. On the
         # synchronous in-process path this is safe — sub-batches run sequentially,
@@ -7059,7 +7070,7 @@ class MemoryEngine(MemoryEngineInterface):
             append_doc_ids: set[str] = set()
             for item in contents:
                 item_doc_id = item.get("document_id")
-                if item.get("update_mode") == "append" and item_doc_id:
+                if item.get("update_mode") == "append" and item_doc_id and not item.get("_operation_append_target"):
                     append_doc_ids.add(item_doc_id)
             for append_doc_id in append_doc_ids:
                 # Same read as the orchestrator's append base: the store answers with the body
@@ -7438,6 +7449,13 @@ class MemoryEngine(MemoryEngineInterface):
                     operation_id,
                     exc_info=True,
                 )
+
+        if not cancelled:
+            from .retain.orchestrator import complete_operation_append_targets
+
+            await complete_operation_append_targets(
+                await self._get_backend(), bank_id, contents, operation_id
+            )
 
         return _RetainExecutionResult(
             unit_ids=result,

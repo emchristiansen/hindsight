@@ -12,6 +12,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -1418,6 +1419,263 @@ def _process_extracted_facts(
     )
 
 
+
+@dataclass(frozen=True)
+class OperationAppendTarget:
+    """Private execution plan. Durable metadata holds identities, never another body copy."""
+
+    operation_id: str
+    document_id: str
+    target_hash: str
+    expected_hash: str
+    resumed: bool
+    # None is legacy/unknown ancestry; an empty set is a known empty base.
+    # Position AND hash distinguish unchanged inherited source from this
+    # operation's committed chunks, including equal text at a new position.
+    inherited_chunks: frozenset[tuple[int, str]] | None
+
+    def owns_chunk(self, index: int, content_hash: str) -> bool:
+        return self.inherited_chunks is None or (index, content_hash) not in self.inherited_chunks
+
+
+def _append_body_hash(text: str) -> str:
+    return hashlib.sha256((fact_extraction._sanitize_text(text) or "").encode()).hexdigest()
+
+
+async def _append_products_hash(conn, bank_id: str, document_id: str) -> str:
+    """Identity witness, not content equality: equal-body rewrites mint different units.
+
+    Called under the document write lock, on the product transaction's connection.
+    No facts/body copies are retained in the receipt. Links/ANN and metadata may
+    advance independently; source chunk and unit identities must stay the same.
+    """
+    from ..memories import get_memories
+
+    store = get_memories()
+    chunks = await store.load_existing_chunks(
+        conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id,
+    )
+    units = await store.memory_ids_for_chunks(
+        conn=conn, fq_table=fq_table, bank_id=bank_id, chunk_ids=[chunk.chunk_id for chunk in chunks],
+    )
+    return hashlib.sha256(json.dumps(
+        [sorted((chunk.chunk_index, chunk.chunk_id, chunk.content_hash) for chunk in chunks),
+         sorted(str(unit_id) for unit_id in units)], separators=(",", ":"),
+    ).encode()).hexdigest()
+
+
+async def _locked_append_receipt(conn, bank_id: str, plan: OperationAppendTarget):
+    """All planned-product paths take operation THEN document, including completion."""
+    from ..memories import get_memories
+
+    row = await conn.fetchrow(
+        f"SELECT bank_id, result_metadata FROM {fq_table('async_operations')} "
+        "WHERE operation_id = $1 FOR UPDATE", uuid.UUID(plan.operation_id),
+    )
+    if row is None or row["bank_id"] != bank_id:
+        raise ConcurrentAppendConflict("Append operation disappeared or changed bank")
+    meta = row["result_metadata"] or {}
+    if isinstance(meta, str):
+        meta = json.loads(meta)
+    receipt = (meta.get("append_targets_v1") or {}).get(plan.document_id)
+    if receipt is None or receipt.get("target_hash") != plan.target_hash:
+        raise ConcurrentAppendConflict("Append target receipt changed before product access")
+    current_hash = await get_memories().lock_document_hash(
+        conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=plan.document_id,
+    )
+    witness = receipt.get("products_hash")
+    if witness is not None:
+        if current_hash != plan.target_hash or witness != await _append_products_hash(conn, bank_id, plan.document_id):
+            raise ConcurrentAppendConflict("Append committed products were replaced by another writer")
+    else:
+        expected = None if receipt["base_hash"] == _APPEND_BASE_ABSENT else receipt["base_hash"]
+        if current_hash != expected:
+            raise ConcurrentAppendConflict("Prepared append has no own committed product witness")
+    return meta, receipt
+
+
+@asynccontextmanager
+async def _operation_append_write(conn, bank_id: str, plan: OperationAppendTarget | None):
+    """Witness ONLY writes that commit atomically with this operation's products.
+
+    The caller owns the surrounding transaction. Exceptions roll back both
+    products and witness; a prepared receipt alone can never authorize recovery.
+    """
+    if plan is None:
+        yield
+        return
+    meta, receipt = await _locked_append_receipt(conn, bank_id, plan)
+    yield
+    from ..memories import get_memories
+
+    current_hash = await get_memories().lock_document_hash(
+        conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=plan.document_id,
+    )
+    if current_hash != plan.target_hash:
+        raise ConcurrentAppendConflict("Append product transaction did not materialize its target")
+    receipt["products_hash"] = await _append_products_hash(conn, bank_id, plan.document_id)
+    await conn.execute(
+        f"UPDATE {fq_table('async_operations')} SET result_metadata = "
+        "COALESCE(result_metadata, '{}'::jsonb) || $1::jsonb WHERE operation_id = $2",
+        json.dumps({"append_targets_v1": meta["append_targets_v1"]}), uuid.UUID(plan.operation_id),
+    )
+
+
+async def complete_operation_append_targets(pool, bank_id, contents, operation_id):
+    """Completion is explicit and only follows ALL slices and their finalizers."""
+    plans = [item.get("_operation_append_target") for item in contents]
+    plans = [plan for plan in plans if isinstance(plan, OperationAppendTarget)]
+    if not plans:
+        return
+    from ..memories import get_memories
+
+    async with acquire_with_retry(pool) as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                f"SELECT result_metadata FROM {fq_table('async_operations')} "
+                "WHERE operation_id = $1 FOR UPDATE", uuid.UUID(operation_id)
+            )
+            if row is None:
+                raise ConcurrentAppendConflict("Append operation disappeared before completion")
+            meta = row["result_metadata"] or {}
+            if isinstance(meta, str):
+                meta = json.loads(meta)
+            receipts = dict(meta.get("append_targets_v1") or {})
+            for plan in plans:
+                _, receipt = await _locked_append_receipt(conn, bank_id, plan)
+                if receipt.get("products_hash") is None:
+                    raise ConcurrentAppendConflict("Prepared append cannot complete without committed products")
+                receipts[plan.document_id] = {**receipt, "complete": True}
+            await conn.execute(
+                f"UPDATE {fq_table('async_operations')} SET result_metadata = "
+                "COALESCE(result_metadata, '{}'::jsonb) || $1::jsonb WHERE operation_id = $2",
+                json.dumps({"append_targets_v1": receipts}), uuid.UUID(operation_id),
+            )
+
+
+async def resolve_operation_append_targets(pool, bank_id, contents, operation_id):
+    """Bind each PG append to one target BEFORE splitting or reading another base.
+
+    A prepared receipt plus the actual body distinguishes pre-write retry from partial
+    materialization. A changed body is a conflict, not permission to silently rebase.
+    Legacy slice checkpoints only establish a recoverable target when the stored body
+    is exactly this operation's complete input. They never establish whole completion.
+    """
+    if not operation_id:
+        return contents
+    from ..memories import get_memories
+
+    store = get_memories()
+    if store.store_owned_for(bank_id):
+        return contents  # Store-owned retains already have their own atomic session.
+    append_items = [item for item in contents if item.get("update_mode") == "append"]
+    if not append_items:
+        return contents
+    from collections import Counter
+
+    doc_ids = [item.get("document_id") for item in append_items]
+    doc_counts = Counter(item.get("document_id") for item in contents)
+    if (
+        not all(doc_ids) or len(set(doc_ids)) != len(doc_ids)
+        or any(doc_counts[doc_id] != 1 for doc_id in doc_ids)
+    ):
+        raise ConcurrentAppendConflict("Operation-bound append requires one complete input per document")
+    result = []
+    for item in contents:
+        if item.get("update_mode") != "append":
+            result.append(item)
+            continue
+        doc_id = item["document_id"]
+        incoming = item.get("content", "")
+        input_hash = _append_body_hash(incoming)
+        async with acquire_with_retry(pool) as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    f"SELECT bank_id, result_metadata FROM {fq_table('async_operations')} "
+                    "WHERE operation_id = $1 FOR UPDATE", uuid.UUID(operation_id)
+                )
+                if row is None or row["bank_id"] != bank_id:
+                    raise ConcurrentAppendConflict("Append operation missing or belongs to another bank")
+                meta = row["result_metadata"] or {}
+                if isinstance(meta, str):
+                    meta = json.loads(meta)
+                receipts = dict(meta.get("append_targets_v1") or {})
+                receipt = receipts.get(doc_id)
+                # Read products under the same document lock used by every writer.
+                # An absent row is still protected by the later product CAS.
+                await store.lock_document_hash(
+                    conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=doc_id,
+                )
+                base = await store.read_document_base(
+                    conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=doc_id
+                )
+                current = base.original_text if base else None
+                current_hash = base.content_hash if base else _APPEND_BASE_ABSENT
+                if base and (current is None or _append_body_hash(current) != current_hash):
+                    raise ConcurrentAppendConflict("Append document body/hash contract is unavailable")
+                if receipt is not None:
+                    if receipt.get("input_hash") != input_hash:
+                        raise ConcurrentAppendConflict("Append operation input changed after target preparation")
+                    target_hash = receipt["target_hash"]
+                    if receipt.get("products_hash") is not None:
+                        if current_hash != target_hash or receipt["products_hash"] != await _append_products_hash(conn, bank_id, doc_id):
+                            raise ConcurrentAppendConflict("Append committed products were replaced by another writer")
+                        target = current
+                        resumed = True
+                    elif current_hash == receipt["base_hash"]:
+                        target = append_document_body(current, incoming) if current else incoming
+                        resumed = False
+                    else:
+                        raise ConcurrentAppendConflict("Prepared append has no own committed product witness")
+                    if target is None or _append_body_hash(target) != target_hash:
+                        raise ConcurrentAppendConflict("Append target cannot be reconstructed from its receipt")
+                else:
+                    committed = meta.get("facts_committed_document_ids") or []
+                    legacy = doc_id in committed or (
+                        meta.get("facts_committed") and not committed
+                        and meta.get("document_ids") == [doc_id]
+                    )
+                    if legacy:
+                        if current != incoming:
+                            raise ConcurrentAppendConflict("Legacy append checkpoint has an ambiguous materialized target")
+                        target = incoming
+                        resumed = True
+                    else:
+                        target = append_document_body(current, incoming) if current else incoming
+                        resumed = False
+                    target_hash = _append_body_hash(target)
+                    receipts[doc_id] = {
+                        "input_hash": input_hash, "base_hash": current_hash,
+                        "target_hash": target_hash,
+                        # Only an actual legacy facts checkpoint can seed a witness;
+                        # target equality alone never supplies actor provenance.
+                        "products_hash": await _append_products_hash(conn, bank_id, doc_id) if legacy else None,
+                        # Persist result ancestry before any product commits so
+                        # a retry can recover its own IDs without returning the
+                        # unchanged base's IDs as newly retained results.
+                        "inherited_chunks": None if legacy else [
+                            [chunk.chunk_index, chunk.content_hash]
+                            for chunk in await store.load_existing_chunks(
+                                conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=doc_id
+                            )
+                        ],
+                    }
+                    # Intent is durable first; ONLY the product transaction may
+                    # add products_hash atomically with its own committed writes.
+                    await conn.execute(
+                        f"UPDATE {fq_table('async_operations')} SET result_metadata = "
+                        "COALESCE(result_metadata, '{}'::jsonb) || $1::jsonb WHERE operation_id = $2",
+                        json.dumps({"append_targets_v1": receipts}), uuid.UUID(operation_id),
+                    )
+        inherited = receipts[doc_id].get("inherited_chunks")
+        plan = OperationAppendTarget(
+            operation_id, doc_id, target_hash, current_hash, resumed,
+            None if inherited is None else frozenset((int(index), value) for index, value in inherited),
+        )
+        result.append({**item, "content": target, "_operation_append_target": plan})
+    return result
+
+
 async def retain_batch(
     pool: Any,
     embeddings_model,
@@ -1778,7 +2036,26 @@ async def retain_batch(
     append_base_hash: str | None = None
     is_append = update_mode == "append" and bool(effective_doc_id) and is_first_batch
 
-    if is_append:
+    append_target = contents_dicts[0].get("_operation_append_target")
+    if append_target is not None:
+        # Execution state is never a caller retain parameter or stored document field.
+        contents_dicts = [{k: v for k, v in item.items() if k != "_operation_append_target"}
+                          for item in contents_dicts]
+        if not isinstance(append_target, OperationAppendTarget) or (
+            append_target.operation_id != operation_id or append_target.document_id != effective_doc_id
+        ):
+            raise ConcurrentAppendConflict("Append target execution identity mismatch")
+        # Every slice already belongs to the fixed full target. Never prepend again.
+        # The engine's first flag is global to a packed multi-document execution;
+        # for a planned append, offset zero is this document's own first slice.
+        is_first_batch = chunk_index_offset == 0
+        is_append = is_first_batch
+        append_base_hash = append_target.expected_hash if is_first_batch else append_target.target_hash
+        if full_document_body is not None and _append_body_hash(full_document_body) != append_target.target_hash:
+            raise ConcurrentAppendConflict("Splitter changed the operation-bound append target")
+        if full_document_body is None and _append_body_hash(contents_dicts[0]["content"]) != append_target.target_hash:
+            raise ConcurrentAppendConflict("Retain input changed the operation-bound append target")
+    if is_append and append_target is None:
         # The base text comes from whichever store HOLDS it: the SQL `documents` row, or the
         # record of a store that owns the document store (whose SQL row, when there was one,
         # kept `original_text` NULL — reading it there silently turned the append into a replace).
@@ -1896,7 +2173,7 @@ async def retain_batch(
     # append, chunks ended up covering 4,348 of 18,538 chars. Only slice 1 (the one holding the
     # prepend) may delta; `update_mode` is readable on every slice because the splitter copies it
     # onto each one, so slices 2..N opt out here too rather than re-deleting the body slice 1 wrote.
-    _delta_full_body = full_document_body if update_mode != "append" else None
+    _delta_full_body = full_document_body if update_mode != "append" or append_target is not None else None
 
     # Delta runs ONLY on the first sub-batch. Widening this to every slice changes the Postgres path
     # too, and three things downstream assume the narrow gate: the caller keeps one result list per
@@ -1924,7 +2201,11 @@ async def retain_batch(
     from ..memories import get_memories as _get_memories_delta
 
     _delta_provider = _get_memories_delta()
-    if not force_reextract and attempts_delta_retain(_delta_provider, bank_id, is_first_batch):
+    if (
+        not force_reextract
+        and not (append_target is not None and append_target.resumed)
+        and attempts_delta_retain(_delta_provider, bank_id, is_first_batch)
+    ):
         delta_result = await _try_delta_retain(
             pool,
             embeddings_model,
@@ -1948,6 +2229,8 @@ async def retain_batch(
             full_document_body=full_document_body,
             delta_full_body=_delta_full_body,
             append_base_hash=append_base_hash,
+            operation_append_target=append_target,
+            chunk_index_offset=chunk_index_offset,
             attachment_loader=attachment_loader,
             vlm_config=vlm_config,
         )
@@ -2031,6 +2314,7 @@ async def retain_batch(
         document_prefetch=document_prefetch,
         progress_callback=progress_callback,
         append_base_hash=append_base_hash,
+        operation_append_target=append_target,
         force_reextract=force_reextract,
         attachment_loader=attachment_loader,
         vlm_config=vlm_config,
@@ -2452,6 +2736,7 @@ async def _streaming_retain_batch(
     document_prefetch: "dict[str, dict] | asyncio.Task | None" = None,
     progress_callback: "Callable[..., Awaitable[None]] | None" = None,
     append_base_hash: str | None = None,
+    operation_append_target: OperationAppendTarget | None = None,
     force_reextract: bool = False,
     attachment_loader: "RetainAttachmentLoader | None" = None,
     vlm_config: "LLMConfig | None" = None,
@@ -2493,6 +2778,9 @@ async def _streaming_retain_batch(
     # document exists with a matching content_hash and has committed chunks,
     # the producer can skip already-extracted chunks to avoid duplicate work.
     existing_chunk_hashes: set[str] = set()
+    existing_chunk_positions: dict[int, str] | None = None
+    existing_chunk_ids: dict[int, str] = {}
+    skipped_chunk_ids: list[str] = []
     # When the caller is processing a sub-batch sliced out of an oversized
     # item (see _split_contents_into_sub_batches), full_document_body
     # carries the full original document body. Use it for the doc-row write
@@ -2546,6 +2834,16 @@ async def _streaming_retain_batch(
                 document_id=effective_doc_id,
                 content_hash=new_content_hash,
             )
+            if operation_append_target is not None:
+                state = await _get_memories_recov().load_document_chunks(
+                    backend=pool, fq_table=fq_table, bank_id=bank_id,
+                    document_id=effective_doc_id, include_text=False,
+                )
+                if state.content_hash == new_content_hash:
+                    existing_chunk_positions = {c.chunk_index: c.content_hash for c in state.chunks}
+                    existing_chunk_ids = {c.chunk_index: c.chunk_id for c in state.chunks}
+                else:
+                    existing_chunk_positions = {}
             if existing_chunk_hashes:
                 is_recovery = True
                 log_buffer.append(
@@ -2553,6 +2851,8 @@ async def _streaming_retain_batch(
                     f"will skip matching and preserve existing data"
                 )
     except Exception:
+        if operation_append_target is not None:
+            raise  # A failed recovery read is not permission to re-extract committed work.
         pass  # If we can't load, just process all chunks
 
     # ---------------------------------------------------------------------------
@@ -2799,7 +3099,15 @@ async def _streaming_retain_batch(
         try:
             for i, chunk_text in enumerate(all_pre_chunks):
                 chunk_hash = chunk_storage.compute_chunk_hash(chunk_text)
-                if chunk_hash in existing_chunk_hashes:
+                already_stored = (
+                    existing_chunk_positions.get(i + chunk_index_offset) == chunk_hash
+                    if existing_chunk_positions is not None else chunk_hash in existing_chunk_hashes
+                )
+                if already_stored:
+                    if operation_append_target is not None and operation_append_target.owns_chunk(
+                        i + chunk_index_offset, chunk_hash
+                    ):
+                        skipped_chunk_ids.append(existing_chunk_ids[i + chunk_index_offset])
                     # Memory: skipped chunks aren't needed either.
                     all_pre_chunks[i] = ""
                     skipped_total += 1
@@ -3019,7 +3327,7 @@ async def _streaming_retain_batch(
                     )
                     return
                 async with acquire_with_retry(pool) as conn:
-                    async with conn.transaction():
+                    async with conn.transaction(), _operation_append_write(conn, bank_id, operation_append_target):
                         # Same create-and-lock the fact-bearing path uses. Routed
                         # through the ops layer so this branch takes the row lock
                         # on Oracle too, and so the append gate below sees the
@@ -3217,7 +3525,7 @@ async def _streaming_retain_batch(
                 return
 
             async with acquire_with_retry(pool) as conn:
-                async with conn.transaction():
+                async with conn.transaction(), _operation_append_write(conn, bank_id, operation_append_target):
                     # --- Document ownership gate ---
                     # Ensure the document row exists, lock it to serialize all
                     # concurrent same-document writers, and read its pre-existing
@@ -3395,6 +3703,8 @@ async def _streaming_retain_batch(
     # Check if facts are already committed (recovery from previous crash).
     # If so, skip extraction+writes and jump straight to final ANN pass.
     # ---------------------------------------------------------------------------
+    # Operation-bound appends ALWAYS recover from real chunk state. This old
+    # checkpoint is slice-local, not proof that the entire source completed.
     # Only the call that starts a document at chunk 0 may take the whole-document
     # skip. When an oversized single item is split into several sequential
     # sub-batches that SHARE one document_id AND one operation_id (see
@@ -3407,7 +3717,7 @@ async def _streaming_retain_batch(
     # its work — crash-safety for those chunks still comes from the per-chunk hash
     # recovery (existing_chunk_hashes) below.
     facts_already_committed = False
-    if operation_id and chunk_index_offset == 0:
+    if operation_id and chunk_index_offset == 0 and operation_append_target is None:
         try:
             async with acquire_with_retry(pool) as conn:
                 row = await conn.fetchrow(
@@ -3489,10 +3799,12 @@ async def _streaming_retain_batch(
                 log_buffer.append(f"[streaming] Document {effective_doc_id} tracked (no facts, store-owned, PG-free)")
             else:
                 async with acquire_with_retry(pool) as conn:
-                    async with conn.transaction():
-                        await _edge_provider.lock_pending_document(
-                            conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=effective_doc_id
+                    async with conn.transaction(), _operation_append_write(conn, bank_id, operation_append_target):
+                        existing_hash = await _edge_provider.lock_document_for_write(
+                            conn=conn, ops=pool.ops, fq_table=fq_table,
+                            bank_id=bank_id, document_id=effective_doc_id
                         )
+                        _assert_append_base_unchanged(existing_hash)
                         if is_recovery:
                             await fact_storage.upsert_document_metadata(
                                 conn,
@@ -3539,6 +3851,15 @@ async def _streaming_retain_batch(
                 async with conn.transaction():
                     await outbox_callback(conn)
             outbox_fired[0] = True
+
+        # Skipping extraction does not finish pending ANN or transfer custody of
+        # the committed result IDs. Recover ONLY this slice's skipped chunks;
+        # document-wide loading here would repeat other slices' IDs and ANN work.
+        if skipped_chunk_ids and not pipeline_aborted[0]:
+            async with acquire_with_retry(pool) as conn:
+                async with conn.transaction(), _operation_append_write(conn, bank_id, operation_append_target):
+                    recovered_ids = await chunk_storage.memory_ids_for_chunks(conn, bank_id, skipped_chunk_ids)
+            all_unit_ids = list(dict.fromkeys([*all_unit_ids, *recovered_ids]))
 
         # Mark facts as committed in operation metadata (crash recovery checkpoint)
         if operation_id and all_unit_ids:
@@ -3697,6 +4018,8 @@ async def _try_delta_retain(
     # deliberately not for an append.
     delta_full_body: str | None = None,
     append_base_hash: str | None = None,
+    operation_append_target: OperationAppendTarget | None = None,
+    chunk_index_offset: int = 0,
     attachment_loader: "RetainAttachmentLoader | None" = None,
     vlm_config: "LLMConfig | None" = None,
 ) -> RetainBatchResult | None:
@@ -3829,13 +4152,11 @@ async def _try_delta_retain(
     )
 
     if not unchanged_indices:
-        # `delta_full_body`, not `full_document_body`: this branch is the OVERSIZED REPLACEMENT
-        # safety valve, and an append must not reach it. An append's `full_document_body` now
-        # carries the complete body (stored base + tail), so it satisfies "strictly appends" by
-        # construction — and taking the metadata-only path here would preserve the historical
-        # chunks while never extracting the tail this append exists to add. `delta_full_body` is
-        # None for an append, which keeps this exactly as reachable as it was.
-        if _is_strict_append_of_stored_document(
+        # This safety valve belongs ONLY to oversized replacement. A planned
+        # append also supplies its full target for a correct delta diff, but a
+        # strict prefix extension is not proof its first slice was materialized.
+        # The explicit append base distinguishes the two even after splitting.
+        if append_base_hash is None and _is_strict_append_of_stored_document(
             original_text_at_load,
             delta_full_body,
         ):
@@ -3857,11 +4178,22 @@ async def _try_delta_retain(
                 full_document_body=full_document_body,
                 config=config,
                 expected_content_hash=doc_hash_at_load,
+                append_base_hash=append_base_hash,
+                operation_append_target=operation_append_target,
             )
         logger.info(f"Delta retain: no unchanged chunks for {effective_doc_id}, falling back to full retain")
         return None
 
     chunks_to_process = changed_indices + new_indices
+
+    # Full-target delta writes more than this slice, but the engine merges
+    # one result group per original input, not one per delta chunk. Assign
+    # each source position to exactly one slice BEFORE extraction consumes
+    # its inputs. Later slices recover their own committed positions.
+    append_slice_end = (
+        chunk_index_offset + len(_chunk_contents_for_delta(contents, config))
+        if operation_append_target is not None else None
+    )
 
     if not chunks_to_process and not removed_indices:
         # Nothing changed — just update document metadata/tags
@@ -3879,6 +4211,8 @@ async def _try_delta_retain(
             full_document_body=full_document_body,
             config=config,
             expected_content_hash=doc_hash_at_load,
+            append_base_hash=append_base_hash,
+            operation_append_target=operation_append_target,
         )
 
     # Build content items for only the changed/new chunks
@@ -3907,6 +4241,8 @@ async def _try_delta_retain(
             full_document_body=full_document_body,
             config=config,
             expected_content_hash=doc_hash_at_load,
+            append_base_hash=append_base_hash,
+            operation_append_target=operation_append_target,
         )
 
     # Freshness recheck BEFORE the (expensive) LLM extraction.
@@ -3930,6 +4266,10 @@ async def _try_delta_retain(
         backend=pool, fq_table=fq_table, bank_id=bank_id, document_id=effective_doc_id
     )
     if recheck_hash is not None and doc_hash_at_load is not None and recheck_hash != doc_hash_at_load:
+        if append_base_hash is not None:
+            # A different append occurrence is not ours, even if its text is equal.
+            # Never move this append's CAS expectation to the competing target.
+            raise ConcurrentAppendConflict("Append base changed before delta extraction")
         log_buffer.append(
             f"[delta] Document {effective_doc_id} changed before extraction "
             f"(concurrent retain) — rechecking diff against current state"
@@ -3962,6 +4302,8 @@ async def _try_delta_retain(
                 full_document_body=full_document_body,
                 config=config,
                 expected_content_hash=recheck_hash,
+                append_base_hash=append_base_hash,
+                operation_append_target=operation_append_target,
             )
         log_buffer.append(
             f"[delta] Recheck: {len(recheck.changed) + len(recheck.new) + len(recheck.removed)} chunks still differ — "
@@ -4060,7 +4402,7 @@ async def _try_delta_retain(
         # and replaced the document since then. If the content_hash changed,
         # the chunk state we based our delta diff on is stale — abort.
         async with acquire_with_retry(pool) as conn:
-            async with conn.transaction():
+            async with conn.transaction(), _operation_append_write(conn, bank_id, operation_append_target):
                 current_hash = await _delta_store.lock_document_hash(
                     conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=effective_doc_id
                 )
@@ -4233,6 +4575,13 @@ async def _try_delta_retain(
         # written; the streaming path redoes the work under its own lock, and
         # for an append its base check turns the loss into a retry.
         return None
+    if append_slice_end is not None:
+        result_unit_ids = [[
+            unit_id
+            for delta_index, ids in enumerate(result_unit_ids)
+            if chunk_index_offset <= delta_chunk_map[delta_index] < append_slice_end
+            for unit_id in ids
+        ]]
     await _record_retain_document_outcome(pool, bank_id, effective_doc_id, sum(len(ids) for ids in result_unit_ids))
     # Count content + context tokens that actually went through extraction.
     # ``delta_contents`` holds the per-chunk RetainContent items for the
@@ -4256,6 +4605,8 @@ async def _delta_metadata_only(
     full_document_body: str | None = None,
     config: Any = None,
     expected_content_hash: str | None = None,
+    append_base_hash: str | None = None,
+    operation_append_target: OperationAppendTarget | None = None,
 ) -> RetainBatchResult | None:
     """Handle the case where no chunks changed — just update document metadata and tags."""
     from ..memories import get_memories as _get_memories_meta
@@ -4326,11 +4677,15 @@ async def _delta_metadata_only(
         return RetainBatchResult([[] for _ in contents], TokenUsage(), 0)
 
     async with acquire_with_retry(pool) as conn:
-        async with conn.transaction():
+        async with conn.transaction(), _operation_append_write(conn, bank_id, operation_append_target):
             # Lock the document row to serialize with concurrent retains
             current_content_hash = await _meta_store.lock_document_hash(
                 conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id
             )
+            if append_base_hash is not None:
+                expected_base = None if append_base_hash == _APPEND_BASE_ABSENT else append_base_hash
+                if current_content_hash != expected_base:
+                    raise ConcurrentAppendConflict("Append base changed before metadata-only commit")
             if expected_content_hash is not None and current_content_hash != expected_content_hash:
                 log_buffer.append(
                     f"[delta] Document {document_id} changed before metadata update — falling back to full retain"
