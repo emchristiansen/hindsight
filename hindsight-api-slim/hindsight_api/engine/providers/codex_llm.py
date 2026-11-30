@@ -218,6 +218,45 @@ def _raise_on_sse_failure(event_type: str | None, data: Any) -> None:
     raise CodexStreamError(f"Codex backend failed the response ({event_type}): {code}: {message or data}")
 
 
+def _to_responses_content(content: Any) -> Any:
+    """Translate an OpenAI chat-style content-part list into Responses input parts.
+
+    Retain assembles multimodal messages in the chat-completions part vocabulary
+    (``text``, ``image_url``, ``file``; see ``attachment_content.build_prompt_parts``),
+    converted per provider. The Codex backend speaks the Responses API, which
+    rejects those type tags with 400 ``invalid_value`` at
+    ``input[0].content[0].type``; it reads ``input_text``, ``input_image`` and
+    ``input_file``. Only user turns carry parts.
+
+    A plain string, which is what every text-only call sends, passes straight
+    through untouched. A part this function does not know is passed on as it
+    is, so the backend's own error names it.
+    """
+    if not isinstance(content, list):
+        return content
+
+    parts: list[Any] = []
+    for part in content:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "text":
+            parts.append({"type": "input_text", "text": part["text"]})
+        elif kind == "image_url":
+            image = part["image_url"]
+            # Responses requires ``detail``; ``auto`` is what chat-completions applies
+            # when a part names none.
+            parts.append({"type": "input_image", "image_url": image["url"], "detail": image.get("detail", "auto")})
+        elif kind == "file":
+            file = part["file"]
+            converted: dict[str, Any] = {"type": "input_file"}
+            for key in ("file_data", "file_id", "filename"):
+                if key in file:
+                    converted[key] = file[key]
+            parts.append(converted)
+        else:
+            parts.append(part)
+    return parts
+
+
 class CodexLLM(LLMInterface):
     """
     LLM provider using OpenAI Codex OAuth authentication.
@@ -588,7 +627,7 @@ class CodexLLM(LLMInterface):
                 {
                     "type": "message",
                     "role": msg.get("role", "user"),
-                    "content": msg.get("content", ""),
+                    "content": _to_responses_content(msg.get("content", "")),
                 }
                 for msg in user_messages
             ],
@@ -1029,7 +1068,7 @@ class CodexLLM(LLMInterface):
                     {
                         "type": "message",
                         "role": role,
-                        "content": content,
+                        "content": _to_responses_content(content),
                     }
                 )
 
