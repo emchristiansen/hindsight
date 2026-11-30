@@ -257,6 +257,66 @@ def _to_responses_content(content: Any) -> Any:
     return parts
 
 
+def _unverified_jwt_claims(token: Any) -> dict[str, Any] | None:
+    """JWT payload claims decoded locally without signature checks; None when unreadable."""
+    import base64
+
+    try:
+        payload = str(token).split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except Exception:
+        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def _jwt_principal(claims: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Unmodified ``(chatgpt_account_id, sub)`` when both are non-blank strings, else None.
+
+    Identifiers are opaque and compared exactly; trimming would turn unequal ones into a match.
+    """
+    if claims is None:
+        return None
+    auth_claims = claims.get("https://api.openai.com/auth")
+    account = auth_claims.get("chatgpt_account_id") if isinstance(auth_claims, dict) else None
+    subject = claims.get("sub")
+    if not (isinstance(account, str) and account.strip() and isinstance(subject, str) and subject.strip()):
+        return None
+    return account, subject
+
+
+def _codex_identity_note(id_token: Any, access_token: Any, account_id: Any) -> str:
+    """Log text naming the principal a Codex home holds, from its id_token email claim.
+
+    The claims are decoded locally without signature checks or network: this labels a log
+    line, it does not authenticate anything. The email is shown only when the selected
+    access_token and the id_token carry the SAME non-empty ``(chatgpt_account_id, sub)``
+    principal and that account is the one the provider will send. Members of one ChatGPT
+    workspace share ``chatgpt_account_id``, so the subject must match too; a stale or mixed
+    auth file therefore cannot print one member's email next to another's credentials.
+    Never includes token material.
+    """
+    id_claims = _unverified_jwt_claims(id_token)
+    if id_claims is None:
+        return "email unknown: no readable id_token"
+    access_principal = _jwt_principal(_unverified_jwt_claims(access_token))
+    if access_principal is None:
+        return "email unknown: access_token has no account and subject claims"
+    if not account_id or access_principal[0] != account_id:
+        return "email unknown: access_token account claim does not match selected account"
+    id_principal = _jwt_principal(id_claims)
+    if id_principal is None:
+        return "email unknown: id_token has no account and subject claims"
+    if id_principal[0] != access_principal[0]:
+        return "email unknown: id_token account claim does not match"
+    if id_principal[1] != access_principal[1]:
+        return "email unknown: id_token subject claim does not match access_token"
+    email = id_claims.get("email")
+    if not isinstance(email, str) or not email.strip():
+        return "email unknown: id_token has no email claim"
+    verified = "" if id_claims.get("email_verified") is True else ", email_verified not true"
+    return f"id_token email claim {email.strip()}{verified}; local decode, not provider-verified"
+
+
 class CodexLLM(LLMInterface):
     """
     LLM provider using OpenAI Codex OAuth authentication.
@@ -294,7 +354,11 @@ class CodexLLM(LLMInterface):
         try:
             access_token, account_id = self._load_codex_auth()
             refresh_token = self._load_codex_refresh_token()
-            logger.info(f"Loaded Codex OAuth credentials for account: {account_id}")
+            identity_note = _codex_identity_note(self._load_codex_id_token(), access_token, account_id)
+            logger.info(
+                f"Loaded Codex OAuth credentials for account: {account_id} "
+                f"({identity_note}; codex_home={self._codex_home or 'default'})"
+            )
         except Exception as e:
             auth_file = default_codex_auth_file(self._codex_home)
             raise RuntimeError(
@@ -434,6 +498,23 @@ class CodexLLM(LLMInterface):
 
         return access_token, account_id
 
+    def _load_codex_id_token(self) -> str | None:
+        """Read ``tokens.id_token`` from the configured auth file; None when unreadable.
+
+        Used only to label log lines (see ``_codex_identity_note``); never raises.
+        """
+        auth_file = (
+            self._auth_manager._auth_file
+            if hasattr(self, "_auth_manager")
+            else default_codex_auth_file(self._codex_home)
+        )
+        try:
+            with open(auth_file) as f:
+                token = json.load(f).get("tokens", {}).get("id_token")
+        except Exception:
+            return None
+        return token if isinstance(token, str) else None
+
     def _load_codex_refresh_token(self) -> str | None:
         """Read ``tokens.refresh_token`` from the configured auth file.
 
@@ -532,7 +613,9 @@ class CodexLLM(LLMInterface):
     async def verify_connection(self) -> None:
         """Verify Codex connection by making a simple test call."""
         try:
-            logger.info(f"Verifying Codex LLM: model={self.model}, account={self.account_id}...")
+            # Recomputed now: token adoption can change the selected principal after __init__.
+            identity_note = _codex_identity_note(self._load_codex_id_token(), self.access_token, self.account_id)
+            logger.info(f"Verifying Codex LLM: model={self.model}, account={self.account_id} ({identity_note})...")
             await self.call(
                 messages=[{"role": "user", "content": "Say 'ok'"}],
                 max_completion_tokens=10,
