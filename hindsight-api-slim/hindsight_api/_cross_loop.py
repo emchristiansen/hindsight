@@ -43,8 +43,13 @@ __all__ = ["CrossLoopSemaphore", "CrossLoopLock"]
 
 #: Backoff bounds for a saturated wait. Starts tight so an uncontended-but-just-freed
 #: slot is picked up almost immediately, and widens so a long queue does not spin.
+#: Every waiter polls on its own, so the loop's cost is (waiters / _MAX_DELAY) wakeups a
+#: second. One retain creates a waiter for each chunk of its document at once; hundreds
+#: of queued extraction calls at 20 ms kept the worker's loop busy with nothing but these
+#: wakeups. At 0.5 s that cost falls 25-fold, and a granted permit idles at most 0.5 s
+#: before calls that run for tens of seconds.
 _MIN_DELAY = 0.001
-_MAX_DELAY = 0.02
+_MAX_DELAY = 0.5
 
 
 class _Ticket:
