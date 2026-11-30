@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
 from agent.secret_scope import UnscopedSecretError, get_secret
@@ -281,9 +282,51 @@ def _check_api_supports_update_mode_append(api_url: str, api_key: str | None = N
 _loop: asyncio.AbstractEventLoop | None = None
 _loop_thread: threading.Thread | None = None
 _loop_lock = threading.Lock()
+# Per invocation, not provider-instance state: concurrent sessions and retries must
+# share their own remaining budget without changing tool/retain timeouts.
+_prefetch_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "hindsight_prefetch_deadline", default=None
+)
 
 # Pushed to the per-provider retain queue to wake the writer for a clean exit.
 _WRITER_SENTINEL = object()
+
+
+class _RetiringClients:
+    """Clients withdrawn from use whose close has not yet succeeded.
+
+    Usability and cleanup ownership are separate: a failed client leaves the provider's
+    usable-client slot at once, so later calls build a replacement, but stays owned here
+    until its own close completes or shutdown closes it. The lock guards membership only and
+    is never held across a close.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: list[Any] = []
+
+    def add(self, client: Any) -> None:
+        with self._lock:
+            self._clients.append(client)
+
+    def discard(self, client: Any) -> None:
+        with self._lock:
+            self._clients = [c for c in self._clients if c is not client]
+
+    def take_all(self) -> list[Any]:
+        with self._lock:
+            clients, self._clients = self._clients, []
+            return clients
+
+    def __contains__(self, client: Any) -> bool:
+        with self._lock:
+            return any(c is client for c in self._clients)
+
+
+def _check_prefetch_deadline() -> None:
+    deadline = _prefetch_deadline.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("Synchronous recall deadline exhausted")
 
 
 def _get_loop() -> asyncio.AbstractEventLoop:
@@ -302,14 +345,52 @@ def _get_loop() -> asyncio.AbstractEventLoop:
         return _loop
 
 
-def _run_sync(coro, timeout: float = _DEFAULT_TIMEOUT):
+def _run_sync(coro, timeout: float = _DEFAULT_TIMEOUT, *, cancel_on_timeout: bool = False):
     """Schedule *coro* on the shared loop and block until done."""
     from agent.async_utils import safe_schedule_threadsafe
 
-    future = safe_schedule_threadsafe(coro, _get_loop())
+    started, settled = threading.Event(), threading.Event()
+
+    async def owned_operation():
+        started.set()
+        try:
+            try:
+                _check_prefetch_deadline()
+            except TimeoutError:
+                coro.close()
+                raise
+            return await coro
+        finally:
+            settled.set()
+
+    scheduled = owned_operation() if cancel_on_timeout else coro
+    try:
+        future = safe_schedule_threadsafe(scheduled, _get_loop())
+    except BaseException:
+        if cancel_on_timeout:
+            scheduled.close()
+            coro.close()
+        raise
     if future is None:
+        if cancel_on_timeout:
+            coro.close()
         raise RuntimeError("Hindsight loop unavailable")
-    return future.result(timeout=timeout)
+    if cancel_on_timeout and (deadline := _prefetch_deadline.get()) is not None:
+        timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+    try:
+        return future.result(timeout=timeout)
+    except TimeoutError:
+        if cancel_on_timeout:
+            # A canceled proxy is not proof the event-loop Task has finished.
+            # If not started, leave the wrapper queued: it refuses expired work
+            # on entry and closes the unscheduled coroutine itself.
+            if started.is_set():
+                future.cancel()
+            # The host bounds the reply wait and retains this worker in its
+            # home-keyed stuck-call gate until the actual Task/finally settles.
+            # A cancellation-resistant client must not release healthy admission.
+            settled.wait()
+        raise
 
 
 RETAIN_SCHEMA = {
@@ -488,6 +569,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._config = self._api_key = self._client = None
         self._embedded_url = None
         self._client_lock = threading.Lock()
+        self._retiring = _RetiringClients()
         self._api_url, self._mode = _DEFAULT_API_URL, "cloud"
         self._timeout, self._idle_timeout = _DEFAULT_TIMEOUT, _DEFAULT_IDLE_TIMEOUT
         self._bank_id, self._budget, self._bank_id_template = "hermes", "mid", ""
@@ -929,6 +1011,24 @@ class HindsightMemoryProvider(MemoryProvider):
                     platform=self._platform,
                 )
 
+    @contextlib.contextmanager
+    def _client_access(self) -> Iterator[None]:
+        """Bound lock acquisition only for the current synchronous prefetch."""
+        _check_prefetch_deadline()
+        deadline = _prefetch_deadline.get()
+        acquired = (
+            self._client_lock.acquire()
+            if deadline is None
+            else self._client_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        )
+        if not acquired:
+            raise TimeoutError("Synchronous recall client lock deadline exhausted")
+        try:
+            _check_prefetch_deadline()
+            yield
+        finally:
+            self._client_lock.release()
+
     def _get_client(self):
         """Return the cached Hindsight client, creating it at most once.
 
@@ -938,7 +1038,7 @@ class HindsightMemoryProvider(MemoryProvider):
         closed (an unclosed aiohttp session). threading.Lock, not asyncio: these are threads, and
         the guarded section never awaits.
         """
-        with self._client_lock:
+        with self._client_access():
             if self._client is None:
                 self._client = (
                     self._new_embedded_client() if self._mode == "local_embedded" else self._new_cloud_client()
@@ -947,26 +1047,61 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def _run_sync(self, coro):
         """Schedule *coro* on the shared loop using the configured timeout."""
-        return _run_sync(coro, timeout=self._timeout)
+        deadline = _prefetch_deadline.get()
+        if deadline is None:
+            return _run_sync(coro, timeout=self._timeout)
+        remaining = min(self._timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            coro.close()
+            raise TimeoutError("Synchronous recall deadline exhausted")
+        return _run_sync(coro, timeout=remaining, cancel_on_timeout=True)
 
     def _run_hindsight_operation(self, operation):
         """Run an async client operation; for local_embedded, a stale-daemon
-        connection failure recreates the client and retries once."""
+        connection failure retires the client and retries once with a replacement."""
+        client = None
         try:
-            return self._run_sync(operation(self._get_client()))
+            client = self._get_client()
+            return self._run_client_operation(client, operation)
         except Exception as exc:
             text = f"{type(exc).__name__}: {exc}".lower()
             if self._mode != "local_embedded" or not any(m in text for m in _RETRIABLE_CONNECTION_MARKERS):
                 raise
             logger.info("Hindsight embedded daemon appears unreachable; recreating client and retrying once: %s", exc)
-            with self._client_lock:
-                stale, self._client = self._client, None
-            if stale is not None:
-                # Close it, or its aiohttp session leaks ("Unclosed client session").
-                with contextlib.suppress(Exception):
-                    self._run_sync(stale.aclose())
-            client = self._get_client()
-            return self._run_sync(operation(client))
+            if client is not None:
+                self._retire_client(client)
+            # An exhausted synchronous-prefetch deadline stops here, before any replacement.
+            return self._run_client_operation(self._get_client(), operation)
+
+    def _run_client_operation(self, client, operation):
+        _check_prefetch_deadline()
+        return self._run_sync(operation(client))
+
+    def _retire_client(self, client) -> None:
+        """Withdraw a failed client from use, keeping it owned until a close succeeds.
+
+        Only the admission step holds ``_client_lock``; the close runs outside it, so a slow or
+        cancellation-resistant close neither blocks callers that need a usable client nor hands
+        them the closing one. A failed, expired or cancelled close leaves the client retiring,
+        and shutdown closes it.
+        """
+        with self._client_access():
+            if self._client is not client:
+                return  # another caller already withdrew it and owns its close
+            self._retiring.add(client)  # before clearing the slot: always one visible owner
+            self._client = None
+
+        async def close() -> None:
+            await client.aclose()
+            self._retiring.discard(client)
+
+        try:
+            self._run_sync(close())
+        except Exception as exc:
+            # The shared deadline is spent: the caller gets no replacement attempt. Other
+            # close failures keep the existing retry; the client stays retiring either way.
+            if isinstance(exc, TimeoutError) and _prefetch_deadline.get() is not None:
+                raise
 
     # -- retain writer thread + server-side visibility -------------------------
 
@@ -1554,14 +1689,21 @@ class HindsightMemoryProvider(MemoryProvider):
             try:
                 # Raising keeps the primary's single-bank contract and lets
                 # _run_hindsight_operation retry a stale embedded daemon.
-                first = await primary
-            except BaseException as exc:
-                if not _bank_not_written_yet(exc):
-                    for task in extras:
+                try:
+                    first = await primary
+                except BaseException as exc:
+                    if not _bank_not_written_yet(exc):
+                        raise
+                    first = exc  # nothing retained to the primary yet; the extra banks still answer
+                return [first, *await asyncio.gather(*extras, return_exceptions=True)]
+            finally:
+                # The owning operation cannot acknowledge cancellation while
+                # extra-bank tasks still run independently on the shared loop.
+                for task in [primary, *extras]:
+                    if not task.done():
                         task.cancel()
-                    raise
-                first = exc  # nothing retained to the primary yet; the extra banks still answer
-            return [first, *await asyncio.gather(*extras, return_exceptions=True)]
+                if _prefetch_deadline.get() is not None:
+                    await asyncio.gather(primary, *extras, return_exceptions=True)
 
         results, seen = [], set()
         for bank_id, resp in zip(bank_ids, self._run_hindsight_operation(_recall_all)):
@@ -1637,12 +1779,28 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Prefetch: waiting for background thread to complete")
         self._prefetch_thread.join(timeout=timeout)
 
-    def prefetch(self, query: str, *, session_id: str = "") -> str:
+    @property
+    def prefetch_timeout(self) -> float | None:
+        """Let a supporting host wait for the configured current-query recall budget."""
+        return float(self._timeout) if self._recall_sync and not self._recall_disabled() else None
+
+    def prefetch(self, query: str, *, session_id: str = "", deadline: float | None = None) -> str:
         # Opt-in: recall synchronously against the *current* message so the
         # injected memories match this turn's query, not the previous turn's.
         # See NousResearch/hermes-agent#5820.
         if self._recall_sync:
-            return self._finish_prefetch(*(("", 0) if self._recall_disabled() else self._do_recall(query)))
+            # Older hosts omit deadline. New hosts include startup in this same
+            # budget; embedded reconnect/close/retry must not each get a fresh one.
+            deadline = (
+                min(deadline, time.monotonic() + self._timeout)
+                if deadline is not None
+                else time.monotonic() + self._timeout
+            )
+            token = _prefetch_deadline.set(deadline)
+            try:
+                return self._finish_prefetch(*(("", 0) if self._recall_disabled() else self._do_recall(query)))
+            finally:
+                _prefetch_deadline.reset(token)
         # Default: the background worker's result for the previous turn (capped join).
         self._join_prefetch(3.0, log=True)
         with self._prefetch_lock:
@@ -2059,6 +2217,9 @@ class HindsightMemoryProvider(MemoryProvider):
             with contextlib.suppress(Exception):
                 self._close_client()
             self._client = None
+        for client in self._retiring.take_all():
+            with contextlib.suppress(Exception):
+                self._run_sync(client.aclose())
         # The module-global loop is intentionally NOT stopped: it's shared by every
         # provider in the process (one per gateway chat session); stopping it would
         # strand siblings' aiohttp sessions ("Unclosed client session"). Daemon
