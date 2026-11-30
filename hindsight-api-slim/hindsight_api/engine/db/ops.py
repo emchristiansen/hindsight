@@ -168,6 +168,41 @@ def claim_rank_sql(alias: str) -> str:
     return f"(CASE WHEN {alias}.scheduling_class = 'bulk' THEN 1 ELSE 0 END)"
 
 
+# Retains whose document key starts with this prefix are Observatory Chat messages,
+# which Eric named by far the most important input to memory. The key is written once,
+# at submission, so already-accepted Chat work is recognised without touching its row.
+PRIORITY_SERIALIZATION_KEY_PREFIX = "observatory:chat:"
+
+
+def claim_priority_sql(alias: str) -> str:
+    """SQL predicate for a queued row the shared claim serves first after its rotation row.
+
+    True only for a row whose ``serialization_key`` starts with
+    :data:`PRIORITY_SERIALIZATION_KEY_PREFIX`. The predicate reads no payload, so it
+    costs a column comparison on rows the claim already reads.
+    """
+    return f"({alias}.serialization_key LIKE '{PRIORITY_SERIALIZATION_KEY_PREFIX}%')"
+
+
+# Retains whose document key starts with this prefix are Observatory Status updates.
+# The Observatory feed admits a new item only while fewer than a fixed number of its
+# accepted items are outstanding, so Status served by age behind a bank's whole older
+# backlog held every admission slot and kept newly discovered Chat out of the queue. Like
+# the Chat prefix, the key is written once at submission.
+OWED_TURN_SERIALIZATION_KEY_PREFIX = "observatory:status:updates:"
+
+
+def claim_owed_turn_sql(alias: str) -> str:
+    """SQL predicate for a queued row its bank serves on the bank's owed second turn.
+
+    True only for a row whose ``serialization_key`` starts with
+    :data:`OWED_TURN_SERIALIZATION_KEY_PREFIX`. Such a row waits in the same queue as the
+    bank's inherited head, by age, so it is served on a turn Chat never takes. Like
+    :func:`claim_priority_sql` it reads no payload.
+    """
+    return f"({alias}.serialization_key LIKE '{OWED_TURN_SERIALIZATION_KEY_PREFIX}%')"
+
+
 _BANK_SERIALIZED_OPERATION_TYPES = ("graph_maintenance", "consolidation")
 
 
@@ -291,10 +326,11 @@ class ClaimedOperations:
     the cursor any more."""
 
     next_inherit_turn: bool = False
-    """Whether the next claim owes ``next_bank_cursor``'s bank its inheritance
-    turn before the rotation moves past it: set when that bank's turn served a
-    directly claimable non-bulk row while one of its blocked non-bulk rows was
-    waiting on a peer to run first. Always False with an empty cursor."""
+    """Whether the next claim owes ``next_bank_cursor``'s bank its second turn
+    before the rotation moves past it: set when that bank's turn served a Chat or
+    directly claimable non-bulk row while another row of its second queue was
+    waiting — a blocked non-bulk row's peer that must run first, or a row matching
+    :func:`claim_owed_turn_sql`. Always False with an empty cursor."""
 
 
 @dataclass
@@ -1027,8 +1063,8 @@ class DataAccessOps(ABC):
                 state passes.
             inherit_turn: The previous claim's ``next_inherit_turn``. When True,
                 the rotation row is first sought in ``bank_cursor``'s own bank,
-                for the blocked row it still owes, before the walk moves past
-                it. A backend without the rotation ignores it and returns False.
+                for the second-queue row it still owes, before the walk moves
+                past it. A backend without the rotation ignores it and returns False.
             consolidation_bank_priority: Per-bank priority for consolidation scheduling.
                 Maps bank name patterns to integer priorities (higher = claimed first).
                 Patterns support ``*`` as wildcard (converted to SQL ``%`` for LIKE).

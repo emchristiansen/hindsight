@@ -16,6 +16,8 @@ from .ops import (
     TagListingParts,
     UpdatedWindow,
     bank_serialization_sql,
+    claim_owed_turn_sql,
+    claim_priority_sql,
     claim_rank_sql,
     key_serialization_sql,
     memory_unit_columns,
@@ -1939,6 +1941,35 @@ class PostgreSQLOps(DataAccessOps):
         row's wait counts only the bank's older claimable non-bulk rows, and a
         blocked row's chain still advances a head (and its fold) every round.
 
+        The second queue also holds the bank's oldest claimable Observatory
+        Status row (:func:`claim_owed_turn_sql`); the queue serves whichever of
+        that row and the inherited head has waited longer, the head counting
+        from its blocked row's age. The Observatory feed admits a new item only
+        while fewer than a fixed number of its accepted items are outstanding,
+        and Status was served by age behind the bank's whole older backlog, so
+        accepted Status filled every admission slot and newly discovered Chat
+        could not even be queued. Chat cannot fix that by priority: it takes
+        the bank's own turn, so Status gets the owed turn instead. With a single
+        free slot, a round then gives the bank its own turn (Chat first) and its
+        owed turn (Status or the inherited head, by age), so Chat and the second
+        queue each advance every round whatever the other's volume. The bank's
+        other work is served on its own turn when it has no Chat, and otherwise
+        at the wrap, whose lanes serve the oldest work of every bank: an
+        opportunity by age, not a slot this bank holds each round. The bank is
+        owed its second turn when its own turn served a Chat or direct row while
+        a different second-queue row waited.
+
+        Each second-queue candidate must itself be claimable before the older
+        wins. That also changes one case with no Status row: when this claim's
+        reserved pool has already taken the inherited head, the head is skipped
+        rather than chosen and lost to the outer recheck. The rotation then
+        serves the bank's next choice (or, on an owed turn, the next bank's
+        turn) and keeps the round's cursor, where it used to lose the rotation
+        row, fill the slot from the lanes and restart the round; and a turn no
+        longer owes a second turn for a head that is already claimed. With no
+        reservation for the head's operation type (the default for every type
+        but consolidation) this cannot occur.
+
         Each lookup is a seek on ``idx_async_operations_claim_rotation``
         (pending rows by bank, :func:`claim_rank_sql`, age), so ordering by age
         inside the bank costs no scan. The turn's bank reaches them as a scalar
@@ -1977,11 +2008,11 @@ class PostgreSQLOps(DataAccessOps):
         def inherited(bank: str) -> str:
             # The oldest non-bulk row whose key's head — its oldest ready peer,
             # the one row key_serialization_sql admits — is bulk, mapped to that
-            # head. A non-bulk head needs no lending: it is itself a direct row,
-            # older than the row it blocks. A row whose key has a run in flight
-            # is skipped, since no claim can help it; a head already taken by
-            # this claim fails the outer recheck.
-            return f"""(SELECT head.operation_id
+            # head, with the waiting row's age. A non-bulk head needs no lending:
+            # it is itself a direct row, older than the row it blocks. A row whose
+            # key has a run in flight is skipped, since no claim can help it; a
+            # head already taken by this claim fails the outer recheck.
+            return f"""(SELECT head.operation_id, w.created_at AS waited_since
                 FROM {table} w
                 CROSS JOIN LATERAL (
                     SELECT h.operation_id, {claim_rank_sql("h")} AS rank
@@ -2014,6 +2045,44 @@ class PostgreSQLOps(DataAccessOps):
                 ORDER BY w.created_at
                 LIMIT 1)"""
 
+        def owed_turn(bank: str) -> str:
+            # The bank's oldest claimable owed-turn row (Observatory Status), any
+            # class. Same claimable predicate, so it still waits for its own
+            # document's older pending or processing peer.
+            return f"""(SELECT o.operation_id, o.created_at AS waited_since
+                FROM {table} o
+                WHERE o.bank_id = {bank}
+                  AND {claim_owed_turn_sql("o")}
+                  AND {claimable}
+                ORDER BY o.created_at, o.operation_id
+                LIMIT 1)"""
+
+        def second(bank: str) -> str:
+            # The bank's second queue: its inherited head and its owed-turn row,
+            # whichever has waited longer. One queue served by age, so neither can
+            # hold the other back for longer than the rows already ahead of it.
+            # Each candidate must pass the claimable predicate itself before the
+            # older wins: a head this claim already took would only fail the outer
+            # recheck, and must not cost a waiting Status row its turn.
+            return f"""(SELECT s.operation_id
+                FROM ({inherited(bank)} UNION ALL {owed_turn(bank)}) s
+                JOIN {table} o ON o.operation_id = s.operation_id
+                WHERE {claimable}
+                ORDER BY s.waited_since, s.operation_id
+                LIMIT 1)"""
+
+        def priority(bank: str) -> str:
+            # The bank's oldest claimable priority row, served as its direct row
+            # on the bank's own turn. Any class: a priority row is never left
+            # behind the bank's other work by the class its submitter chose.
+            return f"""(SELECT o.operation_id
+                FROM {table} o
+                WHERE o.bank_id = {bank}
+                  AND {claim_priority_sql("o")}
+                  AND {claimable}
+                ORDER BY o.created_at, o.operation_id
+                LIMIT 1)"""
+
         bulk = f"""(SELECT o.operation_id
                 FROM {table} o
                 WHERE o.bank_id = {bank}
@@ -2032,21 +2101,39 @@ class PostgreSQLOps(DataAccessOps):
                 ORDER BY o.bank_id
                 LIMIT 1
             ), owed AS (
-                SELECT CASE WHEN $2::boolean THEN {inherited("$1")} END AS operation_id
+                SELECT CASE WHEN $2::boolean THEN {second("$1")} END AS operation_id
             ), lane AS (
-                SELECT {direct(bank)} AS direct_id, {inherited(bank)} AS inherited_id
+                SELECT COALESCE({priority(bank)}, {direct(bank)}) AS direct_id, {second(bank)} AS second_id
             ), rot_pick AS (
-                SELECT COALESCE(owed.operation_id, lane.direct_id, lane.inherited_id, {bulk}) AS operation_id,
+                SELECT COALESCE(owed.operation_id, lane.direct_id, lane.second_id, {bulk}) AS operation_id,
                        (owed.operation_id IS NULL
                         AND lane.direct_id IS NOT NULL
-                        AND lane.inherited_id IS NOT NULL
-                        AND lane.inherited_id != lane.direct_id) AS next_inherit
+                        AND lane.second_id IS NOT NULL
+                        AND lane.second_id != lane.direct_id) AS next_inherit
                 FROM owed, lane
             ), rot AS (
                 SELECT o.operation_id, 0 AS tier, o.created_at, p.next_inherit,
                        {claim_rank_sql("o")} AS lane, 0::bigint AS load
                 FROM rot_pick p
                 JOIN {table} o ON o.operation_id = p.operation_id
+            ), pri AS (
+                -- Priority rows (Observatory Chat), oldest first, right after the
+                -- rotation row and before the lanes: tier 1 like fifo, but load 0
+                -- where every fifo candidate's load is at least 1. Same claimable
+                -- predicate, so a row still waits for its own document's older pending
+                -- or processing peer. Never the claim's last slot: the rotation row
+                -- (tier 0) keeps the first slot whenever there is one, so a one-slot
+                -- claim still advances the round, and at the wrap, with no rotation
+                -- row, the lanes keep at least one slot. Other banks and older work
+                -- are therefore served under any Chat burst.
+                SELECT o.operation_id, 1 AS tier, o.created_at, FALSE AS next_inherit,
+                       {claim_rank_sql("o")} AS lane, 0::bigint AS load
+                FROM {table} o
+                WHERE {claim_priority_sql("o")}
+                  AND {claimable}
+                  AND NOT EXISTS (SELECT 1 FROM rot WHERE rot.operation_id = o.operation_id)
+                ORDER BY o.created_at, o.operation_id
+                LIMIT ${idx} - 1
             ), executions AS (
                 SELECT DISTINCT ON (
                            o.bank_id, o.operation_type, o.serialization_key,
@@ -2087,6 +2174,7 @@ class PostgreSQLOps(DataAccessOps):
                       AND {claim_rank_sql("o")} = lanes.lane
                       AND {claimable}
                       AND NOT EXISTS (SELECT 1 FROM rot WHERE rot.operation_id = o.operation_id)
+                      AND NOT EXISTS (SELECT 1 FROM pri WHERE pri.operation_id = o.operation_id)
                     ORDER BY o.created_at
                     LIMIT ${idx}
                 ) h
@@ -2095,10 +2183,11 @@ class PostgreSQLOps(DataAccessOps):
                 SELECT f.operation_id, 1 AS tier, f.created_at, FALSE AS next_inherit, f.lane,
                        COALESCE((SELECT i.n FROM in_flight i WHERE i.lane = f.lane), 0)
                        + (SELECT COUNT(*) FROM rot WHERE rot.lane = f.lane)
+                       + (SELECT COUNT(*) FROM pri WHERE pri.lane = f.lane)
                        + ROW_NUMBER() OVER (PARTITION BY f.lane ORDER BY f.created_at, f.operation_id) AS load
                 FROM fifo_pool f
             ), cand AS (
-                SELECT * FROM rot UNION ALL SELECT * FROM fifo
+                SELECT * FROM pri UNION ALL SELECT * FROM rot UNION ALL SELECT * FROM fifo
             )
             SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count,
                    o.serialization_key, o.bank_id, c.tier, c.next_inherit
