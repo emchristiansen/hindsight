@@ -10,17 +10,19 @@ Stop with Ctrl+C (graceful shutdown).
 import argparse
 import asyncio
 import atexit
+import contextlib
 import logging
 import os
 import signal
 import socket
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from ..config import get_config, load_dotenv_for_entrypoint
 from ..engine.task_backend import WorkerTaskBackend
-from .poller import WorkerPoller
+from .poller import _CANCEL_DRAIN_TIMEOUT, _WALL_CEILINGS, ActiveTaskInfo, ClaimedTask, WorkerPoller, _wall_timeout_for
 
 # Filter deprecation warnings from third-party libraries
 warnings.filterwarnings("ignore", message="websockets.legacy is deprecated")
@@ -30,6 +32,204 @@ warnings.filterwarnings("ignore", message="websockets.server.WebSocketServerProt
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 logger = logging.getLogger(__name__)
+
+
+class SettlingPoller(WorkerPoller):
+    """The poller as this worker runs it, with a shutdown that lets each task reach its own terminal state.
+
+    Upstream ``shutdown_graceful`` cancels whatever is still running when its drain timeout ends, terminal writes
+    included, and hands those rows back: one at its retry limit is failed, the others run again at retry + 1, work that
+    had already run among them. Here that timeout still applies to consolidation, whose ceiling moves with progress, and
+    to task types with no ceiling. Shutdown never cancels:
+
+    - a task inside its terminal write, which ``_write_terminal`` retries for its own deadline;
+    - a task under an absolute wall-clock ceiling (retain, refresh_mental_model). The ceiling cancels its executor;
+      shutdown then waits for that cancellation, and whatever cleanup the executor does, to finish.
+
+    Both then reach their terminal write through the normal path. Neither wait has a time bound here: the ceiling
+    triggers cancellation but does not bound cleanup, and ``_write_terminal``'s deadline is a retry horizon, checked
+    between attempts, not a bound on one database call or on all of a fold's writes. A kill ends the wait (the unit's
+    stop timeouts, or podman's health kill when no stop is under way), as does a second signal; startup recovery then
+    hands the task back as before. A terminal write that never lands is logged and handed back by the release, not
+    recorded.
+
+    The release also waits for the poll loop to end. Setting ``_shutdown`` stops further claims but not one already
+    running; released first, its rows would be committed 'processing' afterwards and left with nobody running them.
+
+    A cancelled task can still reach its terminal write: its executor may finish or raise while handling the
+    cancellation. Whenever a task is inside its terminal write, shutdown waits for it, cancelled or not. Once the drain
+    ends, no terminal write may start: the release has handed the row back, and a late 'failed', retry or deferral write
+    (none is limited to 'processing' rows) would overwrite that, leaving two dispositions for one operation.
+
+    Every task disposition passes through ``_mark_all_completed``, ``_mark_all_failed``, ``_defer_all`` or
+    ``_schedule_retry_all``, whether ``_write_terminal`` wraps it or not (the append-conflict deferral calls
+    ``_defer_all`` directly). Each of those is admitted the same way as ``_write_terminal``: refused once the drain has
+    ended, otherwise counted in ``_settling`` until it returns, so the drain waits for it. The per-operation writes they
+    call refuse too, as a backstop for any other caller.
+    """
+
+    def __init__(self, *args: Any, request_stop: Callable[[], None], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._request_stop = request_stop
+        self._settling: dict[str, int] = {}  # operation_id -> disposition writes under way (they nest)
+        self._polling = False
+        self._releasing = False
+
+    async def _poll_loop(self) -> None:
+        self._polling = True
+        try:
+            await super()._poll_loop()
+        finally:
+            self._polling = False
+
+    def _admit_disposition(self, operation_id: str, status: str) -> bool:
+        """Register one disposition write for ``operation_id``, or refuse it because the drain has ended.
+
+        No await separates the check from the registration, so the drain cannot end between them; once registered, the
+        drain waits for the write (``shutdown_graceful`` awaits every task in ``_settling``).
+        """
+        if self._releasing:
+            logger.warning(
+                f"Worker {self._worker_id} not marking task {operation_id} {status}: its drain has ended and the "
+                f"release hands the task back"
+            )
+            return False
+        self._settling[operation_id] = self._settling.get(operation_id, 0) + 1
+        return True
+
+    def _settled(self, operation_id: str) -> None:
+        n = self._settling[operation_id] - 1
+        if n:
+            self._settling[operation_id] = n
+        else:
+            del self._settling[operation_id]
+
+    async def _write_terminal(self, task: ClaimedTask, status: str, write: Callable[[], Awaitable[None]]) -> bool:
+        if not self._admit_disposition(task.operation_id, status):
+            return False
+        try:
+            return await super()._write_terminal(task, status, write)
+        finally:
+            self._settled(task.operation_id)
+
+    async def _dispose(self, task: ClaimedTask, status: str, write: Callable[[], Awaitable[None]]) -> None:
+        if not self._admit_disposition(task.operation_id, status):
+            return
+        try:
+            await write()
+        finally:
+            self._settled(task.operation_id)
+
+    async def _mark_all_completed(self, task: ClaimedTask) -> None:
+        write = super()._mark_all_completed
+        await self._dispose(task, "completed", lambda: write(task))
+
+    async def _mark_all_failed(self, task: ClaimedTask, error_message: str) -> None:
+        write = super()._mark_all_failed
+        await self._dispose(task, "failed", lambda: write(task, error_message))
+
+    async def _defer_all(self, task: ClaimedTask, exec_date, reason: str, metadata: dict[str, Any] | None = None) -> None:
+        write = super()._defer_all
+        await self._dispose(task, "deferred", lambda: write(task, exec_date, reason, metadata))
+
+    async def _schedule_retry_all(self, task: ClaimedTask, retry_at, reason: str) -> None:
+        write = super()._schedule_retry_all
+        await self._dispose(task, "retry", lambda: write(task, retry_at, reason))
+
+    def _refuse_after_release(self, operation_id: str, status: str) -> bool:
+        if self._releasing:
+            logger.warning(f"Worker {self._worker_id} not marking operation {operation_id} {status} after its release")
+        return self._releasing
+
+    async def _mark_completed(self, operation_id: str, schema: str | None):
+        if not self._refuse_after_release(operation_id, "completed"):
+            await super()._mark_completed(operation_id, schema)
+
+    async def _mark_failed(self, operation_id: str, error_message: str, schema: str | None):
+        if not self._refuse_after_release(operation_id, "failed"):
+            await super()._mark_failed(operation_id, error_message, schema)
+
+    async def _schedule_retry(self, operation_id: str, retry_at: Any, error_message: str, schema: str | None):
+        if not self._refuse_after_release(operation_id, "retry"):
+            await super()._schedule_retry(operation_id, retry_at, error_message, schema)
+
+    async def _defer_operation(
+        self, operation_id: str, exec_date: Any, reason: str, schema: str | None, metadata: dict[str, Any] | None = None
+    ):
+        if not self._refuse_after_release(operation_id, "deferred"):
+            await super()._defer_operation(operation_id, exec_date, reason, schema, metadata)
+
+    def _exit_process(self) -> None:
+        # Upstream sends this process SIGTERM when a terminal write never lands. During a stop the signal handler takes
+        # that for an operator's second signal and exits at once, leaving every row 'processing'. Ask main for the
+        # graceful stop instead. If it is already under way, its release hands the row back, as startup recovery would.
+        if self._shutdown.is_set():
+            logger.warning(f"Worker {self._worker_id} is already stopping; its release hands that task back")
+        self._request_stop()
+
+    def _shutdown_spares(self, operation_id: str, info: ActiveTaskInfo) -> bool:
+        """Whether shutdown lets this task finish by itself instead of cancelling it at the drain timeout."""
+        if operation_id in self._settling:
+            return True
+        ceiling = _WALL_CEILINGS.get(info.task_type)
+        return ceiling is not None and not ceiling.extends_on_progress and _wall_timeout_for(info.task_type) is not None
+
+    async def shutdown_graceful(self, timeout: float = 30.0) -> None:
+        """Stop claiming, wait for running tasks, then hand back whatever this worker still owns.
+
+        At ``timeout`` each task still running is either spared (``_shutdown_spares``), and then awaited until it
+        finishes, or cancelled. A cancelled task gets ``_CANCEL_DRAIN_TIMEOUT`` to finish, as upstream; one that ignores
+        the cancellation is left to the release, unless it is inside its terminal write, which is always awaited.
+        """
+        logger.info(f"Worker {self._worker_id} initiating graceful shutdown")
+        self._shutdown.set()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        decided: dict[asyncio.Task[Any], float | None] = {}  # task -> when it was cancelled, or None if spared
+        reported = -1
+        while True:
+            now = loop.time()
+            async with self._in_flight_lock:
+                running = {op: info for op, info in self._active_tasks.items() if not info.bg_task.done()}
+            if now >= deadline:
+                for op, info in running.items():
+                    if info.bg_task in decided:
+                        continue
+                    if self._shutdown_spares(op, info):
+                        decided[info.bg_task] = None
+                        logger.info(f"Worker {self._worker_id} letting task {op} ({info.task_type}) finish")
+                    else:
+                        info.bg_task.cancel()
+                        decided[info.bg_task] = now
+                        logger.warning(f"Worker {self._worker_id} cancelling task {op} ({info.task_type})")
+            awaited = [
+                info.bg_task
+                for op, info in running.items()
+                if decided.get(info.bg_task) is None
+                or now - decided[info.bg_task] < _CANCEL_DRAIN_TIMEOUT
+                or op in self._settling
+            ]
+            if not awaited and not self._polling:
+                # In the same step as the check, so no terminal write can start between it and the release.
+                self._releasing = True
+                break
+            if len(awaited) != reported:
+                reported = len(awaited)
+                claim = " and its last claim" if self._polling else ""
+                logger.info(f"Worker {self._worker_id} waiting for {reported} in-flight tasks{claim}")
+            if awaited:
+                await asyncio.wait(awaited, timeout=0.5, return_when=asyncio.FIRST_COMPLETED)
+            else:
+                await asyncio.sleep(0.1)
+        logger.info(f"Worker {self._worker_id} drain finished")
+
+        # As upstream: stop a startup recovery still walking schemas, then hand back what this worker still owns.
+        if self._recovery_task is not None and not self._recovery_task.done():
+            self._recovery_task.cancel()
+            await asyncio.wait([self._recovery_task], timeout=_CANCEL_DRAIN_TIMEOUT)
+        released = await self.release_own_tasks()
+        if released:
+            logger.warning(f"Worker {self._worker_id} returned {released} in-flight operations to 'pending'")
 
 
 def _install_shutdown_signal_handlers(
@@ -310,7 +510,16 @@ def main():
         from hindsight_api.config import DEFAULT_DATABASE_SCHEMA
 
         schema = None if config.database_schema == DEFAULT_DATABASE_SCHEMA else config.database_schema
-        poller = WorkerPoller(
+        # Set by the first signal or by the poller's own stop request; main then shuts down gracefully.
+        shutdown_requested = asyncio.Event()
+
+        def request_stop() -> None:
+            """The poller asks to stop. Not a signal, so it is never taken for an operator's second one."""
+            if not shutdown_requested.is_set():
+                print("\nPoller requested shutdown, initiating graceful shutdown...")
+                shutdown_requested.set()
+
+        poller = SettlingPoller(
             # Not `_backend` directly: it is Optional only because `close()` clears it, and
             # this runs while the engine is live.
             backend=memory._require_backend(),
@@ -324,21 +533,24 @@ def main():
             consolidation_bank_priority=config.worker_consolidation_bank_priority or None,
             max_retries=config.worker_max_retries,
             on_wall_timeout=memory.on_task_wall_timeout,
+            request_stop=request_stop,
         )
 
         # Create the HTTP app for metrics/health
         app = create_worker_app(poller, memory)
 
         # Setup signal handlers for graceful shutdown using asyncio
-        shutdown_requested = asyncio.Event()
         force_exit = False
+        signal_received = False
         async_handlers_installed = False
 
         loop = asyncio.get_event_loop()
 
         def signal_handler():
-            nonlocal force_exit
-            if shutdown_requested.is_set():
+            # Counts signals only: a stop the poller requested (request_stop) is not one, so the operator's first
+            # signal after it still drains and only a second forces the exit.
+            nonlocal force_exit, signal_received
+            if signal_received:
                 # Second signal = force exit
                 print("\nReceived second signal, forcing immediate exit...")
                 force_exit = True
@@ -348,7 +560,11 @@ def main():
                     loop.remove_signal_handler(signal.SIGTERM)
                 sys.exit(1)
             else:
-                print("\nReceived shutdown signal, initiating graceful shutdown...")
+                signal_received = True
+                if shutdown_requested.is_set():
+                    print("\nReceived shutdown signal; graceful shutdown already under way...")
+                else:
+                    print("\nReceived shutdown signal, initiating graceful shutdown...")
                 print("(Press Ctrl+C again to force immediate exit)")
                 shutdown_requested.set()
 
@@ -373,6 +589,11 @@ def main():
             access_log=False,
         )
         server = uvicorn.Server(uvicorn_config)
+        # The handler above owns SIGINT/SIGTERM and stops this server itself (should_exit
+        # below). uvicorn's own capture would also take the first signal and, once its
+        # server has stopped, raise it again; the handler would then read it as a second
+        # signal and force an exit in the middle of the poller's drain.
+        server.capture_signals = contextlib.nullcontext
 
         # Start the event-loop stall watchdog: if a task blocks the loop, this
         # logs the culprit stack so a failing /health can be attributed to a
