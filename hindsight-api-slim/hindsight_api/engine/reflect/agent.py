@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from ...cancellation import OperationCancelledError
 from ...config import DEFAULT_RECALL_CHUNKS_MAX_TOKENS, DEFAULT_RECALL_MAX_TOKENS, get_config
 from ...reflect_diagnostics import observe_reflect, reflect_event, reflect_phase
-from ..llm_interface import LLM_TOOL_CHOICE_AUTO, LLMToolChoice
+from ..llm_interface import LLM_TOOL_CHOICE_AUTO, LLMToolChoice, ProviderRateLimitResetError
 from ..llm_trace import LLMQueueWait, reset_queue_wait_sink, set_queue_wait_sink
 from ..llm_transport import describe_llm_error
 from .models import (
@@ -446,7 +446,16 @@ def _count_messages_tokens(messages: list[dict[str, Any]]) -> int:
 
 
 def _is_context_overflow_error(exc: Exception) -> bool:
-    """Return True if the exception signals the LLM context window was exceeded."""
+    """Return True if the exception signals the LLM context window was exceeded.
+
+    A ``ProviderRateLimitResetError`` is a typed quota refusal, never an overflow, whatever
+    its message quotes. When every member of a multi-LLM chain is rate limited, the chain
+    raises one that names each member's error, and a member's may say RESOURCE_EXHAUSTED.
+    Treating it as an overflow would synthesize an answer over evidence the turn never
+    gathered instead of letting the rate limit propagate.
+    """
+    if isinstance(exc, ProviderRateLimitResetError):
+        return False
     msg = str(exc).lower()
     return any(
         phrase in msg

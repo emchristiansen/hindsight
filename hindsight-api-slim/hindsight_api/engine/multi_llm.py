@@ -8,7 +8,8 @@ as a single ``LLMProvider`` so it drops into every existing call path (including
 Member 0 is the **primary** (the operation's unindexed/base LLM); members 1..N are
 the indexed extras (``HINDSIGHT_API_<OP>LLM_<n>_*``). Each member keeps its own
 internal retry budget, so we only advance to the next member after a member has
-exhausted its retries and raised.
+exhausted its retries and raised. A member refused for a rate limit with a time the
+provider stated is skipped by later requests until then (see ``_MemberAvailability``).
 
 Strategies:
 - ``failover``: try members in declared order ``[0..N]``.
@@ -31,10 +32,16 @@ paths.
 import logging
 import threading
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
 
-from ..config import LLM_STRATEGY_FAILOVER, LLM_STRATEGY_METADATA, LLMStrategyConfig
+from ..config import LLM_STRATEGY_FAILOVER, LLM_STRATEGY_METADATA, LLMStrategyConfig, get_config
+from .llm_interface import ProviderRateLimitResetError
 from .llm_wrapper import LLMProvider, OutputTooLongError
+from .remote_retry import status_code_of
 
 if TYPE_CHECKING:
     from .llm_interface import LLMInterface
@@ -55,6 +62,127 @@ def _should_failover(exc: BaseException) -> bool:
     if isinstance(exc, OutputTooLongError):
         return False
     return isinstance(exc, Exception)
+
+
+def _retry_after_at(headers: Mapping[str, str] | None, received: datetime) -> datetime | None:
+    """When a plain 429's ``Retry-After`` says the member may answer again, or None.
+
+    RFC 9110 §10.2.3 gives two forms, both honoured: delay-seconds (``1*DIGIT``),
+    counted from ``received``, when the response arrived; and an HTTP-date, where a
+    date before ``received`` means then. Anything else is None:
+    an absent or empty header, a signed, fractional or exponent number, ``inf`` or
+    ``nan``, an unparseable date, or a moment too far away to represent. The caller
+    then uses the worker's ordinary backoff.
+    """
+    raw = headers.get("Retry-After") if headers else None
+    if not isinstance(raw, str) or not (raw := raw.strip()):
+        return None
+    try:
+        if raw.isascii() and raw.isdigit():
+            return received + timedelta(seconds=int(raw))
+        when = parsedate_to_datetime(raw)
+        if when.tzinfo is None:  # an HTTP-date is always GMT
+            when = when.replace(tzinfo=UTC)
+        return max(when.astimezone(UTC), received)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def _response_headers(exc: Exception) -> Mapping[str, str] | None:
+    """The refusing response's headers, wherever the provider's error keeps them.
+
+    aiohttp-based providers put them on the error (``UpstreamHTTPError.headers``);
+    SDK-based ones on its response (``openai`` and ``anthropic``
+    ``APIStatusError.response.headers``). Both are case-insensitive mappings.
+    """
+    for headers in (getattr(exc, "headers", None), getattr(getattr(exc, "response", None), "headers", None)):
+        if isinstance(headers, Mapping):
+            return headers
+    return None
+
+
+@dataclass(frozen=True)
+class _MemberFailure:
+    """One member's failure in a dispatch, and when the chain observed it.
+
+    For an HTTP refusal that is when its response arrived, which is the moment a
+    ``Retry-After`` delay counts from (RFC 9110 §10.2.3).
+    """
+
+    idx: int
+    exc: Exception
+    observed_at: datetime
+
+
+def _is_rate_limit(exc: Exception) -> bool:
+    """A member's refusal for lack of quota: a known reset, or HTTP 429 without one."""
+    return isinstance(exc, ProviderRateLimitResetError) or status_code_of(exc) == 429
+
+
+def _stated_available_at(failure: _MemberFailure) -> datetime | None:
+    """When the provider said a rate-limited member may answer again, or ``None``.
+
+    Only a provider's own statement counts: the reset of a ``ProviderRateLimitResetError``
+    (a quota's ``resets_at``), or a valid ``Retry-After`` on a plain HTTP 429, counted
+    from that member's response. A plain 429 without a valid ``Retry-After`` states
+    nothing, and neither does any other failure.
+    """
+    exc = failure.exc
+    if isinstance(exc, ProviderRateLimitResetError):
+        return exc.retry_at
+    if not _is_rate_limit(exc):
+        return None
+    return _retry_after_at(_response_headers(exc), failure.observed_at)
+
+
+@dataclass(frozen=True)
+class _Hold:
+    """Until when a member is held back, and the refusal that said so."""
+
+    until: datetime
+    reason: str
+
+
+class _MemberAvailability:
+    """When each member of one chain may answer again after a rate limit.
+
+    One record per ``MultiLLMProvider`` instance, shared by every dispatch on it and by
+    its ``with_config`` wrappers, and kept only in that process's memory. A
+    ``MemoryEngine`` builds separate chains for the default, retain, reflect and
+    consolidation operations (and mental-model refresh when overridden), so each keeps
+    its own record, as do the API and worker processes. Without it each dispatch asked
+    every member again: a retain deferred to the earliest availability was reclaimed at
+    once, and each reclaim re-asked the members whose quota reopens days later. With 34
+    worker slots that recycling multiplied 429s about 47-fold and cut completions.
+
+    A hold is set only from a time the provider stated (``_stated_available_at``). A
+    plain 429 without one sets no hold: the member, which may be refusing only some
+    requests, stays available to every other dispatch. A refusal only ever moves a
+    member's availability later; a success clears it. The lock is a thread lock held for
+    no ``await``, so it is safe across event loops.
+    """
+
+    def __init__(self) -> None:
+        self._holds: dict[int, _Hold] = {}
+        self._lock = threading.Lock()
+
+    def held(self, idx: int, now: datetime) -> _Hold | None:
+        """Member ``idx``'s hold, if it lasts beyond ``now``."""
+        with self._lock:
+            hold = self._holds.get(idx)
+        return hold if hold is not None and hold.until > now else None
+
+    def refused(self, idx: int, until: datetime, reason: str) -> None:
+        """Member ``idx`` refused until ``until``. A known later time is kept."""
+        with self._lock:
+            known = self._holds.get(idx)
+            if known is None or until > known.until:
+                self._holds[idx] = _Hold(until, reason)
+
+    def served(self, idx: int) -> None:
+        """Member ``idx`` answered, so nothing holds it back."""
+        with self._lock:
+            self._holds.pop(idx, None)
 
 
 def _metadata_matches(actual: Any, expected: str) -> bool:
@@ -118,6 +246,7 @@ class MultiLLMProvider:
                 f"{len(members)} members (primary + indexed); they must match."
             )
         self._scheduler = _WeightedRoundRobin(weights)
+        self._availability = _MemberAvailability()
 
         if strategy.mode == LLM_STRATEGY_METADATA:
             for route in strategy.routes or []:
@@ -161,17 +290,26 @@ class MultiLLMProvider:
         return None
 
     async def _dispatch(self, method_name: str, **kwargs: Any) -> Any:
-        last_exc: BaseException | None = None
         order = self._member_order()
-        for position, idx in enumerate(order):
+        now = datetime.now(UTC)
+        # A member held by an earlier refusal's stated time is not asked again until
+        # then; the rest keep the strategy's order.
+        ready = [idx for idx in order if self._availability.held(idx, now) is None]
+        if len(ready) < len(order):
+            logger.debug("LLM members %s are rate limited; %s skips them", sorted(set(order) - set(ready)), method_name)
+        failures: list[_MemberFailure] = []
+        for position, idx in enumerate(ready):
             member = self._members[idx]
             try:
-                return await getattr(member, method_name)(**kwargs)
+                result = await getattr(member, method_name)(**kwargs)
             except BaseException as e:  # noqa: BLE001 - re-raised unless it should fail over
                 if not _should_failover(e):
                     raise
-                last_exc = e
-                remaining = len(order) - position - 1
+                failure = _MemberFailure(idx, e, datetime.now(UTC))
+                failures.append(failure)
+                if (until := _stated_available_at(failure)) is not None:
+                    self._availability.refused(idx, until, str(e))
+                remaining = len(ready) - position - 1
                 logger.warning(
                     "LLM member %d (%s/%s) failed on %s: %s%s",
                     idx,
@@ -181,9 +319,59 @@ class MultiLLMProvider:
                     e,
                     f"; trying next member ({remaining} left)" if remaining else "; no members left",
                 )
-        # All members failed; surface the last error (loop ran at least once).
-        assert last_exc is not None
-        raise last_exc
+            else:
+                self._availability.served(idx)
+                return result
+        # No member answered. If each was rate limited, now or still from before, defer
+        # to the first member's availability; otherwise surface the last failure that was
+        # not a rate limit, so it is neither turned into a deferral nor hidden behind
+        # another member's quota.
+        if all(_is_rate_limit(f.exc) for f in failures):
+            raise self._rate_limit_deferral(order, failures) from (failures[-1].exc if failures else None)
+        raise next(f.exc for f in reversed(failures) if not _is_rate_limit(f.exc))
+
+    def _rate_limit_deferral(self, order: list[int], failures: list[_MemberFailure]) -> ProviderRateLimitResetError:
+        """The deferral for a chain in which every member is rate limited.
+
+        The chain is available at the earliest moment any of its members may answer.
+        A held member counts from its hold, which this dispatch's refusals have just
+        updated. A member that answered this dispatch with a plain 429 and no valid
+        ``Retry-After`` counts from the end of the chain plus the worker's ordinary task
+        retry backoff, so the operation waits a real backoff without the provider having
+        named a time. Any other member is available now: its hold has passed, or another
+        dispatch has just been served by it. The deferral is therefore never in the past.
+
+        Raising this rather than the last member's error keeps the outcome independent of
+        the rotation order. The worker turns it into a deferral that spends no retry, so
+        rate limits alone never exhaust an operation's retries; and the operation is not
+        parked past the first member's availability.
+        """
+        now = datetime.now(UTC)
+        backoff_end = now + timedelta(seconds=get_config().worker_task_retry_backoff_seconds)
+        holds = {idx: self._availability.held(idx, now) for idx in order}
+        unstated = {f.idx for f in failures if _stated_available_at(f) is None}
+
+        def available(idx: int) -> datetime:
+            hold = holds[idx]
+            at = hold.until if hold else now
+            return max(at, backoff_end) if idx in unstated else at
+
+        retry_at = min(available(idx) for idx in order)
+        errors = {f.idx: f.exc for f in failures}
+
+        def describe(idx: int) -> str:
+            hold = holds[idx]
+            if idx in errors:
+                return f"member {idx}: {errors[idx]}"
+            if hold is None:
+                return f"member {idx}: no longer rate limited"
+            return f"member {idx}: rate limited until {hold.until.isoformat()} ({hold.reason})"
+
+        detail = "; ".join(describe(idx) for idx in order)
+        return ProviderRateLimitResetError(
+            retry_at=retry_at,
+            message=f"All {len(order)} LLM members are rate limited; first available at {retry_at.isoformat()} ({detail})",
+        )
 
     async def call(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
         return await self._dispatch("call", messages=messages, **kwargs)
