@@ -1059,6 +1059,12 @@ async def _run_reflect_agent_inner(
         hundreds of citations the synthesis model never saw (#3122).
         """
         nonlocal total_input_tokens, total_output_tokens, total_cached_tokens, total_thoughts_tokens
+        # The loop's cooperative cancellation checkpoint (#2122) sits at the top of each
+        # iteration, and this path is reached from inside one, so it never ran again:
+        # an abandoned request still made every synthesis call below. Check before
+        # each round of them.
+        if cancel_check is not None:
+            cancel_check()
         final_system = build_final_system_prompt(bank_profile.get("mission"), llm_output_language, directives)
         chunks = split_context_history(context_history, max_context_tokens)
         # Every call below uses the transport-level cap, never the caller's
@@ -1099,6 +1105,8 @@ async def _run_reflect_agent_inner(
                 )
             )
             # Reduce: one synthesis call over every chunk's claims.
+            if cancel_check is not None:
+                cancel_check()
             prompt = build_reduce_prompt(
                 query,
                 list(claim_sections),
